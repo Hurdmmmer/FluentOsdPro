@@ -232,7 +232,7 @@ namespace FluentOsdPro
             }
             finally
             {
-                Marshal.FinalReleaseComObject(enumerator);
+                Marshal.ReleaseComObject(enumerator);
             }
         }
 
@@ -281,7 +281,7 @@ namespace FluentOsdPro
                             }
                             finally
                             {
-                                Marshal.FinalReleaseComObject(store);
+                                if (Marshal.IsComObject(store)) Marshal.ReleaseComObject(store);
                             }
                         }
 
@@ -295,13 +295,13 @@ namespace FluentOsdPro
                     }
                     finally
                     {
-                        Marshal.FinalReleaseComObject(device);
+                        if (Marshal.IsComObject(device)) Marshal.ReleaseComObject(device);
                     }
                 }
             }
             finally
             {
-                Marshal.FinalReleaseComObject(collection);
+                if (Marshal.IsComObject(collection)) Marshal.ReleaseComObject(collection);
             }
 
             return result;
@@ -326,7 +326,7 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(enumerator);
+                    if (Marshal.IsComObject(enumerator)) Marshal.ReleaseComObject(enumerator);
                 }
             }
             catch (Exception ex)
@@ -361,12 +361,12 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(device);
+                    Marshal.ReleaseComObject(device);
                 }
             }
             finally
             {
-                Marshal.FinalReleaseComObject(enumerator);
+                Marshal.ReleaseComObject(enumerator);
             }
         }
 
@@ -389,12 +389,12 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(device);
+                    Marshal.ReleaseComObject(device);
                 }
             }
             finally
             {
-                Marshal.FinalReleaseComObject(enumerator);
+                Marshal.ReleaseComObject(enumerator);
             }
         }
 
@@ -443,7 +443,7 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(enumerator);
+                    Marshal.ReleaseComObject(enumerator);
                 }
             }
             catch (Exception ex)
@@ -468,7 +468,7 @@ namespace FluentOsdPro
             }
             finally
             {
-                Marshal.FinalReleaseComObject(device);
+                Marshal.ReleaseComObject(device);
             }
         }
 
@@ -486,7 +486,7 @@ namespace FluentOsdPro
             }
             finally
             {
-                Marshal.FinalReleaseComObject(device);
+                Marshal.ReleaseComObject(device);
             }
         }
 
@@ -506,7 +506,7 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(store);
+                    Marshal.ReleaseComObject(store);
                 }
             }
             catch
@@ -603,7 +603,7 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(client);
+                    Marshal.ReleaseComObject(client);
                 }
             }
             catch (Exception ex)
@@ -891,7 +891,7 @@ namespace FluentOsdPro
             {
                 try
                 {
-                    Marshal.FinalReleaseComObject(oldEnum);
+                    Marshal.ReleaseComObject(oldEnum);
                 }
                 catch
                 {
@@ -939,13 +939,13 @@ namespace FluentOsdPro
                         if (!stored)
                         {
                             try { enumerator.UnregisterEndpointNotificationCallback(client); } catch { }
-                            try { Marshal.FinalReleaseComObject(enumerator); } catch { }
+                            try { Marshal.ReleaseComObject(enumerator); } catch { }
                         }
                     }
                     else
                     {
                         Program.LogError("RegisterEndpointNotificationCallback failed, hr=0x" + hr.ToString("X8"), null);
-                        try { Marshal.FinalReleaseComObject(enumerator); } catch { }
+                        try { Marshal.ReleaseComObject(enumerator); } catch { }
                     }
                 }
             }
@@ -1009,7 +1009,7 @@ namespace FluentOsdPro
 
             try
             {
-                Marshal.FinalReleaseComObject(vol);
+                Marshal.ReleaseComObject(vol);
             }
             catch
             {
@@ -1046,7 +1046,7 @@ namespace FluentOsdPro
                 if (hr != 0)
                 {
                     Program.LogError("RegisterControlChangeNotify failed, hr=0x" + hr.ToString("X8"), null);
-                    try { Marshal.FinalReleaseComObject(vol); } catch { }
+                    try { Marshal.ReleaseComObject(vol); } catch { }
                     return;
                 }
 
@@ -1202,7 +1202,7 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(volume);
+                    Marshal.ReleaseComObject(volume);
                 }
             }
             finally
@@ -1250,7 +1250,7 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(volume);
+                    Marshal.ReleaseComObject(volume);
                 }
             }
             finally
@@ -1339,7 +1339,7 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(volume);
+                    Marshal.ReleaseComObject(volume);
                 }
             }
             finally
@@ -1405,7 +1405,7 @@ namespace FluentOsdPro
                 }
                 finally
                 {
-                    Marshal.FinalReleaseComObject(volume);
+                    Marshal.ReleaseComObject(volume);
                 }
             }
             finally

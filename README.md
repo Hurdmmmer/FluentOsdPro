@@ -1,6 +1,6 @@
 # Fluent OSD Pro (`FluentOsdPro`)
 
-**Windows 11 光标级输入法状态指示器（InputSourcePro 风格） · 120Hz 亚克力音量与大写锁定浮窗 · UU 远程 / 中兴 VDI 全屏音量与虚拟桌面守护**
+**Windows 11 光标级输入法状态指示器（InputSourcePro 风格） · 原生精确式触控板三指拖移 · 120Hz 壁纸云母音量与大写锁定浮窗 · 远程桌面全屏守护**
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?logo=windows)](https://github.com/Hurdmmmer/FluentOsdPro)
 [![Framework](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4?logo=dotnet)](https://github.com/Hurdmmmer/FluentOsdPro)
@@ -13,12 +13,15 @@
 
 ## ✨ 核心功能概览
 
-### 1. 光标级输入法状态指示器 (`Caret-Following IME Indicator`)
-- **全场景光标右上角精准跟随（对标 macOS `InputSourcePro`）**：
-  - 结合 `GUIThreadInfo`、`IMM32`（`ImmGetCompositionWindow` / `ImmGetCandidateWindow`）、`MSAA`（`OBJID_CARET`）、原生 `CUIAutomation8`（`IUIAutomationTextPattern2::GetCaretRange` / `IUIAutomationTextPattern::GetSelection`）与 GPU 终端画布特征扫描，实现跨应用光标定位：
+### 1. 光标级输入法状态指示器与壁纸云母取色 (`Caret-Following IME Indicator & Live Wallpaper Mica`)
+- **全场景纯净标准 API 光标精准跟随（对标 macOS `InputSourcePro`）**：
+  - 结合 `Win32 GetGUIThreadInfo`、`IMM32`、`MSAA`（`OBJID_CARET`）与原生 `CUIAutomation8`（`IUIAutomationTextPattern2::GetCaretRange` / `IUIAutomationTextPattern::GetSelection`）标准无障碍通道实现零截屏开销的跨应用光标定位：
     - **原生 Win32 / WPF 应用**：记事本、资源管理器、Office、Visual Studio 等。
     - **Chromium / Electron / CEF 应用**：Chrome、Edge、VS Code、Cursor、飞书、微信等。
-    - **终端与 GPU 自绘应用**：Windows Terminal、PowerShell、以及基于 `MyGoSurface` GPU 直绘的 `Kero` 终端（支持输入框水平分界线锁定与光标 500ms 闪烁熄灭帧自动补偿）。
+    - **终端应用**：Windows Terminal、PowerShell 等标准无障碍终端；对未暴露无障碍光标的纯 GPU 自绘窗口 `0ms` 稳定回退至屏幕底部居中。
+- **无级矢量缩放、驻留时长与独立壁纸云母染色**：
+  - 支持浮窗尺寸 `80% ~ 200%` 无级矢量缩放、显示时长 `800 ~ 3500ms` 及亚克力透明度 `0% ~ 100%` 实时调节；
+  - 内置独立壁纸采样与高对比度强调色引擎（零注册表全局广播、零鼠标卡顿），并支持一键同步配色至 Windows 11 微软拼音候选框。
 - **屏幕边缘智能翻转避让 (`Smart Screen Edge Flip`)**：
   - 默认停靠于输入光标的**右上角**（上方 `6 DIP`、右侧 `4 DIP`）；
   - 当打字靠近当前显示器右边缘、右侧空间不足以完整容纳浮窗时，自动平滑翻转至**光标左上角**；当光标位于屏幕最顶行时自动翻转至光标下方。
@@ -66,6 +69,16 @@
 
 ---
 
+### 5. 原生精确式触控板三指拖移与 WinUI 3 云母控制台 (`Precision Touchpad Three-Finger Drag & Mica Console`)
+- **独立最高优先级原生 `RAWINPUT` 三指拖移引擎（零 `WH_MOUSE_LL` 钩子开销）**：
+  - 直接解析 Windows 精确式触控板 HID 报文（`UsagePage=0x0D, Usage=0x05`，兼容多触点并行与 `Slots=1` 串行混合分包组装），结合硬件 `TipSwitch + Confidence` 防手掌误触与物理毫米 `1:1` 映射；
+  - **同 `ContactId` 多指中值滤波 + 批合并防弹道突刺**：3 指取同 ID 位移中值、2 指取相干均值/小模长分量，配合每轮唤醒合并注入与最小发包间隔保护，彻底消除拖窗口或微调 VS Code 分割条时的非线性弹道瞬移；
+  - **双指滚屏防误触锁 + `3 -> 2 -> 1` 全离板前不断触 + 边缘/文本 `330ms` 智能续拖**：双指滚动期间自动屏蔽第 3 指擦边误触发；起拖后减至 2 指或 1 指持续保持按住并实时感知系统原生指针无缝交接，全离板后单/双指移开或敲击键盘 `0ms` 干脆释放。
+- **WinUI 3 云母响应式设置中心 (`Mica Settings Console`)**：
+  - 采用无边框圆角 DWM `Mica` 云母窗体、跨项弹性滑动指示条与宽度自适应折叠侧边栏，内置实时触点状态胶囊与三指选字交互测试沙盒。
+
+---
+
 ## 🙏 致谢与借鉴项目 (`Acknowledgements & Credits`)
 
 ### 🤖 AI 结对编程与动效设计 (`AI Pair Programming`)
@@ -79,6 +92,7 @@
 2. **[mianhuamu1109/CapsLockFlyout](https://github.com/mianhuamu1109/CapsLockFlyout)** — 借鉴了其轻量化 Windows 状态提示浮窗思路与大写锁定矢量锁扣状态动画设计。
 3. **[unchihugo/FluentFlyout](https://github.com/unchihugo/FluentFlyout)** & **[ModernFlyouts-Community/ModernFlyouts](https://github.com/ModernFlyouts-Community/ModernFlyouts)** — 借鉴了 Windows 11 Fluent Design 亚克力音量浮窗布局、音频设备切换交互与平滑过渡曲线。
 4. **[tanyuan/GetCaretPosEx](https://github.com/tanyuan/GetCaretPosEx)** — 借鉴了其在 Windows 平台跨框架获取真实输入光标坐标的多级回退思路（`GetGUIThreadInfo` -> `ImmGetCompositionWindow` -> `MSAA OBJID_CARET` -> `UIAutomation TextPattern`）。
+5. **[emoacht/RawInput.Touchpad](https://github.com/emoacht/RawInput.Touchpad)**、**[yuyisheshen/ThreeFingerDrag-Windows](https://github.com/yuyisheshen/ThreeFingerDrag-Windows)** & **[klkvsk/precise-three-fingers-drag](https://github.com/klkvsk/precise-three-fingers-drag)** — 均基于 MIT 开源协议，借鉴了其在 Windows 精确式触控板（`HID UsagePage=0x0D, Usage=0x05`）原始触点解析、原生消息线程隔离、`MOUSEEVENTF_MOVE_NOCOALESCE` 亚像素余数累积以及区分文本光标与普通窗口智能释放的优秀设计思想。
 
 ---
 
@@ -101,7 +115,13 @@ FluentOsdPro/
     │   ├── AppSettings.cs             # 配置持久化 (Data/settings.json，含位置与 5 套动画预设)
     │   └── AutoStartManager.cs        # Windows 计划任务高权限无弹窗开机自启管理
     ├── Interop/
-    │   └── ThemeService.cs            # 系统与应用深浅色主题、透明效果、语言与时区检测
+    │   ├── ThemeService.cs            # 系统与应用深浅色主题、透明效果、语言与时区检测
+    │   └── TaskbarMicaSync.cs         # 独立壁纸云母采样、对比度强调色推导与微软拼音候选框主题同步
+    ├── Touchpad/
+    │   ├── TouchpadNative.cs                 # Win32 RawInput / HidP / SendInput 原生互操作定义
+    │   ├── HidTouchpadDevice.cs              # 精确式触控板 HID 描述符解析与 Slots=1 分包帧组装器
+    │   ├── ThreeFingerDragEngine.cs          # 多指同 ID 中值滤波、防瞬移限速与 3->2->1 续拖状态机
+    │   └── TouchpadThreeFingerDragService.cs # 独立最高优先级 HWND_MESSAGE 原始输入消息泵线程
     ├── Audio/
     │   └── AudioController.cs         # Core Audio 音量调节与 PolicyConfig 输出设备切换
     ├── Guards/

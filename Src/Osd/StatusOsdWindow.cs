@@ -14,8 +14,7 @@ namespace FluentOsdPro
 {
     /// <summary>
     /// Windows 11 HardwareConfirmator / CapsLockFlyout style OSD window for CapsLock and Input Method (IME) switches.
-    /// Uses native DWM Acrylic (AllowsTransparency = false + WCA_ACCENT_POLICY + DWMWCP_ROUND) and
-    /// SystemParameters.WindowGlassColor for the bottom state indicator pill.
+    /// Supports crisp vector scaling (OsdScalePercent: 80%..220%, default 135%) and configurable display duration.
     /// </summary>
     internal sealed class StatusOsdWindow : Window
     {
@@ -51,8 +50,6 @@ namespace FluentOsdPro
         private const uint SwpNoActivate = 0x0010;
         private const uint SwpNoOwnerZOrder = 0x0200;
         private const uint SwpNoSendChanging = 0x0400;
-        private const uint SwpAsyncWindowPos = 0x4000;
-        private const uint SwpShowWindow = 0x0040;
         private static readonly IntPtr HwndTopMost = new IntPtr(-1);
 
         private const double InitialFlyoutWidthDip = 84.0;
@@ -62,11 +59,8 @@ namespace FluentOsdPro
         private const double WindowHeightDip = 26.0;
         private const double EnterDurationMs = 130.0;
         private const double ExitDurationMs = 65.0;
-        private const double VisibleDurationMs = 1100.0;
+        private const double DefaultVisibleDurationMs = 1800.0;
         private const int MotionFrameIntervalMs = 8;
-
-        private static readonly Duration StateAnimationDuration =
-            new Duration(TimeSpan.FromMilliseconds(167));
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(
@@ -141,6 +135,8 @@ namespace FluentOsdPro
         private string _lastTitleText;
         private string _lastDetailText;
         private double _flyoutWidthDip = InitialFlyoutWidthDip;
+        private double _flyoutHeightDip = WindowHeightDip;
+        private ScaleTransform _surfaceLayoutScale;
         private bool? _lastAppliedDark;
         private bool? _lastAppliedAcrylic;
         private SolidColorBrush _activeForegroundBrush;
@@ -159,6 +155,12 @@ namespace FluentOsdPro
         private double _currentDpiX = 1.0;
         private double _currentDpiY = 1.0;
         private OsdPlacement _activePlacement;
+        private long _lastLockedCaretVersion = -1;
+        private IntPtr _lastLockedFgHwnd = IntPtr.Zero;
+        private OsdPosition _lastLockedPositionMode = OsdPosition.SameAsVolume;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
 
         private Border _surface;
         private Grid _outerGrid;
@@ -233,12 +235,14 @@ namespace FluentOsdPro
             Top = -32000;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
             BuildVisualTree();
 
             _hideTimer = new DispatcherTimer
             {
-                Interval = TimeSpan.FromMilliseconds(VisibleDurationMs)
+                Interval = TimeSpan.FromMilliseconds(DefaultVisibleDurationMs)
             };
             _hideTimer.Tick += OnHideTimerTick;
 
@@ -259,12 +263,14 @@ namespace FluentOsdPro
 
         private void BuildVisualTree()
         {
+            _surfaceLayoutScale = new ScaleTransform(1.0, 1.0);
             _surface = new Border
             {
                 CornerRadius = new CornerRadius(5),
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(5, 3, 7, 3),
-                SnapsToDevicePixels = true
+                SnapsToDevicePixels = true,
+                LayoutTransform = _surfaceLayoutScale
             };
 
             _outerGrid = new Grid
@@ -279,13 +285,11 @@ namespace FluentOsdPro
 
             FontFamily cjkFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI, Microsoft YaHei");
 
-            // Column 0: InputSourcePro IndicatorViewConfig.swift (.medium):
-            // 16x16 badge, cornerRadius = 3, spacing = 5, filled with textColor and glyph in bgColor
             _iconBadge = new Border
             {
                 Width = 16,
                 Height = 16,
-                CornerRadius = new CornerRadius(3),
+                CornerRadius = new CornerRadius(3.2),
                 BorderThickness = new Thickness(0),
                 Margin = new Thickness(0, 0, 5, 0),
                 HorizontalAlignment = HorizontalAlignment.Left,
@@ -369,12 +373,11 @@ namespace FluentOsdPro
             Grid.SetColumn(_iconBadge, 0);
             _outerGrid.Children.Add(_iconBadge);
 
-            // Column 1: InputSourcePro IndicatorViewConfig.swift (.medium): fontSize = 12.6
             _titleText = new TextBlock
             {
                 FontFamily = cjkFont,
                 FontSize = 12.5,
-                FontWeight = FontWeights.Normal,
+                FontWeight = FontWeights.Medium,
                 MaxWidth = 180,
                 TextTrimming = TextTrimming.None,
                 TextWrapping = TextWrapping.NoWrap,
@@ -664,7 +667,6 @@ namespace FluentOsdPro
             _lockSymbol.Visibility = isLock ? Visibility.Visible : Visibility.Collapsed;
             _iconText.Visibility = isLock ? Visibility.Collapsed : Visibility.Visible;
 
-            // Update theme & wallpaper Mica/accent brushes BEFORE AnimateState -> ApplyBadgeColors
             if (_needsForceRestyle)
             {
                 Program.LogInfo("[StatusOSD] Applying forced DWM acrylic reset on show (pending display/DWM restyle).");
@@ -673,7 +675,6 @@ namespace FluentOsdPro
             _needsForceRestyle = false;
             ApplyCurrentTheme(force: forceStyle, forceResetAccent: forceStyle);
 
-            // Evaluate state & label transitions BEFORE overwriting _last* fields so in-place switching animations fire properly
             AnimateState(visualMode, isEnabled, badgeGlyph, animStyle, animate && wasVisible);
             _titleText.Text = title;
             AnimateLabels(visualMode, title, animStyle, animate && wasVisible);
@@ -694,13 +695,33 @@ namespace FluentOsdPro
                 stackAboveVolume = volBounds;
             }
 
-            // Compute placement ONCE per PresentMessage call so pre-move and PresentOsdWindow share identical coordinates
-            OsdPlacement placement = OsdPlacementService.Calculate(
-                this,
-                _flyoutWidthDip,
-                WindowHeightDip,
-                AppSettings.Current.StatusOsdPosition,
-                stackAboveVolume);
+            IntPtr curFg = GetForegroundWindow();
+            long curCaretVer = OsdPlacementService.CaretInvalidationVersion;
+            OsdPosition posMode = AppSettings.Current.StatusOsdPosition;
+
+            OsdPlacement placement;
+            if (wasVisible &&
+                posMode == OsdPosition.FollowCursor &&
+                _lastLockedPositionMode == OsdPosition.FollowCursor &&
+                curFg != IntPtr.Zero &&
+                curFg == _lastLockedFgHwnd &&
+                curCaretVer == _lastLockedCaretVersion)
+            {
+                // Lock position in-place when toggling Shift repeatedly without typing/moving the caret!
+                placement = _activePlacement;
+            }
+            else
+            {
+                placement = OsdPlacementService.Calculate(
+                    this,
+                    _flyoutWidthDip,
+                    _flyoutHeightDip,
+                    posMode,
+                    stackAboveVolume);
+                _lastLockedFgHwnd = curFg;
+                _lastLockedCaretVersion = curCaretVer;
+                _lastLockedPositionMode = posMode;
+            }
             if (!wasVisible && _hwnd != IntPtr.Zero)
             {
                 bool monitorChanged = Math.Abs(_currentDpiX - placement.DpiScaleX) > 0.01 ||
@@ -710,7 +731,7 @@ namespace FluentOsdPro
                 if (monitorChanged)
                 {
                     int preW = Math.Max(1, (int)Math.Round(_flyoutWidthDip * _currentDpiX));
-                    int preH = Math.Max(1, (int)Math.Round(WindowHeightDip * _currentDpiY));
+                    int preH = Math.Max(1, (int)Math.Round(_flyoutHeightDip * _currentDpiY));
                     SetWindowPos(
                         _hwnd,
                         HwndTopMost,
@@ -742,8 +763,6 @@ namespace FluentOsdPro
             bool isDark = ThemeService.IsSystemDarkTheme();
             bool isLight = !isDark;
             bool enableAcrylic = ThemeService.IsSystemTransparencyEnabled();
-            // FluentOsdPro's own OSD flyouts always use dynamic wallpaper-derived Mica & accent colors;
-            // WallpaperColorSyncEnabled independently controls syncing to Microsoft Pinyin IME.
             Color accentColor = ThemeService.GetAccentColor();
             long micaSignature = TaskbarMicaSync.Signature;
 
@@ -759,9 +778,6 @@ namespace FluentOsdPro
 
             _lastAppliedAccent = accentColor;
 
-            // Use the derived wallpaper accent color (>= 3:1 contrast against the wallpaper Mica
-            // background) for the leading 16x16 IME badge and active CapsLock icon, and pick a
-            // high-contrast glyph foreground inside the badge.
             Color textColor = isLight ? Color.FromArgb(0xF5, 0x14, 0x14, 0x16) : Color.FromArgb(0xFA, 0xFF, 0xFF, 0xFF);
             Color dimmedTextColor = isLight ? Color.FromArgb(0xB8, 0x14, 0x14, 0x16) : Color.FromArgb(0xC8, 0xFF, 0xFF, 0xFF);
             Color badgeFillColor = accentColor;
@@ -819,8 +835,6 @@ namespace FluentOsdPro
             }
             else
             {
-                // 16x16 rounded square (cornerRadius = 3) filled with the wallpaper-derived accent color
-                // and high-contrast glyph inside.
                 _iconBadge.Background = _activeAccentBrush;
                 _iconBadge.BorderThickness = new Thickness(0);
                 _iconText.Foreground = _activeBadgeFgBrush;
@@ -852,7 +866,6 @@ namespace FluentOsdPro
             {
                 case OsdAnimationStyle.SpringPop:
                     {
-                        // InputSourcePro / macOS Sonoma style: horizontal ease-out from the badge (+0 Y, never dropping down!)
                         _titleMotion.BeginAnimation(
                             TranslateTransform.XProperty,
                             new DoubleAnimation(-2.2, 0.0, TimeSpan.FromMilliseconds(130))
@@ -870,7 +883,6 @@ namespace FluentOsdPro
 
                 case OsdAnimationStyle.SmoothFade:
                     {
-                        // Fluent 2 optical cross-dissolve: zero X/Y positional movement
                         _titleText.BeginAnimation(
                             UIElement.OpacityProperty,
                             new DoubleAnimation(0.22, 1.0, TimeSpan.FromMilliseconds(120))
@@ -882,7 +894,6 @@ namespace FluentOsdPro
 
                 case OsdAnimationStyle.CrispSlide:
                     {
-                        // Linear / GitHub 120Hz style: ultra-fast horizontal micro-slide
                         _titleMotion.BeginAnimation(
                             TranslateTransform.XProperty,
                             new DoubleAnimation(-4.5, 0.0, TimeSpan.FromMilliseconds(100))
@@ -897,7 +908,6 @@ namespace FluentOsdPro
 
                 case OsdAnimationStyle.PulseMorph:
                     {
-                        // Dynamic Island style: subtle optical brighten while the outer capsule pulses outward
                         _titleText.BeginAnimation(
                             UIElement.OpacityProperty,
                             new DoubleAnimation(0.35, 1.0, TimeSpan.FromMilliseconds(115))
@@ -936,7 +946,6 @@ namespace FluentOsdPro
                 SetStateBaseValues(visualMode, !isEnabled);
             }
 
-            // Optional whole-capsule outward pulse for Dynamic Island style (expands outward 1.0 -> 1.045 -> 1.0, never shrinks!)
             _contentScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
             _contentScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
             _contentScale.ScaleX = 1.0;
@@ -980,7 +989,6 @@ namespace FluentOsdPro
                     },
                     HandoffBehavior.SnapshotAndReplace);
 
-                // Subtle UPWARD lift (-1.0 -> 0.0), never downward
                 _shackleBounce.BeginAnimation(
                     TranslateTransform.YProperty,
                     new DoubleAnimation(-1.0, 0.0, TimeSpan.FromMilliseconds(135))
@@ -991,7 +999,6 @@ namespace FluentOsdPro
                 return;
             }
 
-            // InputMethod badge micro-animations (strictly center-anchored, Y = 0, no downward drop)
             _genericIconBounce.BeginAnimation(TranslateTransform.XProperty, null);
             _genericIconBounce.BeginAnimation(TranslateTransform.YProperty, null);
             _genericIconBounce.X = 0.0;
@@ -1117,20 +1124,28 @@ namespace FluentOsdPro
             DpiScale dpi = VisualTreeHelper.GetDpi(this);
             double pixelsPerDip = dpi.PixelsPerDip > 0 ? dpi.PixelsPerDip : 1.0;
 
-            double titleWidth = MeasureTextWidth(_titleText, title, pixelsPerDip);
-            // Lock capsule width using fixedWidthReference for BOTH InputMethod ("简体拼音" vs "English") and CapsLock,
-            // preventing the capsule from shrinking horizontally ("一缩") when switching between Chinese and English!
-            if (!string.IsNullOrEmpty(fixedWidthReference))
+            double scale = Clamp(AppSettings.Current.OsdScalePercent / 100.0, 0.80, 2.20);
+            if (_surfaceLayoutScale != null)
             {
-                titleWidth = Math.Max(titleWidth, MeasureTextWidth(_titleText, fixedWidthReference, pixelsPerDip));
+                _surfaceLayoutScale.ScaleX = scale;
+                _surfaceLayoutScale.ScaleY = scale;
             }
 
-            _flyoutWidthDip = Clamp(
+            double titleWidth = MeasureTextWidth(_titleText, title, pixelsPerDip * scale);
+            if (!string.IsNullOrEmpty(fixedWidthReference))
+            {
+                titleWidth = Math.Max(titleWidth, MeasureTextWidth(_titleText, fixedWidthReference, pixelsPerDip * scale));
+            }
+
+            double unscaledWidthDip = Clamp(
                 Math.Ceiling(HorizontalChromeDip + titleWidth + 3.0),
                 MinimumFlyoutWidthDip,
                 MaximumFlyoutWidthDip);
+
+            _flyoutWidthDip = Math.Ceiling(unscaledWidthDip * scale);
+            _flyoutHeightDip = Math.Ceiling(WindowHeightDip * scale);
             Width = _flyoutWidthDip;
-            Height = WindowHeightDip;
+            Height = _flyoutHeightDip;
             UpdateLayout();
         }
 
@@ -1184,21 +1199,6 @@ namespace FluentOsdPro
             return b;
         }
 
-        private static void SplitImeDisplayText(string displayText, out string languageText, out string detailText)
-        {
-            string[] parts = displayText.Split(new[] { " - " }, 2, StringSplitOptions.None);
-            if (parts.Length == 2)
-            {
-                languageText = parts[0];
-                detailText = parts[1];
-            }
-            else
-            {
-                languageText = ThemeService.IsSystemChinese() ? "汉语" : "IME";
-                detailText = displayText;
-            }
-        }
-
         private void PresentOsdWindow(OsdPlacement placement, bool animate, OsdAnimationStyle style)
         {
             _activePlacement = placement;
@@ -1208,6 +1208,7 @@ namespace FluentOsdPro
             _currentLeftDip = _activePlacement.Left;
 
             _hideTimer.Stop();
+            _hideTimer.Interval = TimeSpan.FromMilliseconds(Clamp(AppSettings.Current.OsdDisplayDurationMs, 800, 4000));
 
             if (!animate || style == OsdAnimationStyle.None)
             {
@@ -1331,7 +1332,7 @@ namespace FluentOsdPro
             _activePlacement = OsdPlacementService.Calculate(
                 this,
                 _flyoutWidthDip,
-                WindowHeightDip,
+                _flyoutHeightDip,
                 AppSettings.Current.StatusOsdPosition,
                 stackAboveVolume);
 
@@ -1444,12 +1445,12 @@ namespace FluentOsdPro
             }
 
             Width = _flyoutWidthDip;
-            Height = WindowHeightDip;
+            Height = _flyoutHeightDip;
 
             int xPx = (int)Math.Round(leftDip * _currentDpiX);
             int yPx = (int)Math.Round(topDip * _currentDpiY);
             int wPx = Math.Max(1, (int)Math.Round(_flyoutWidthDip * _currentDpiX));
-            int hPx = Math.Max(1, (int)Math.Round(WindowHeightDip * _currentDpiY));
+            int hPx = Math.Max(1, (int)Math.Round(_flyoutHeightDip * _currentDpiY));
 
             if (ensureShown)
             {

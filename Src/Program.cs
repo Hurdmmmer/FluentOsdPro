@@ -10,6 +10,7 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using FluentOsdPro.Touchpad;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 
@@ -348,6 +349,26 @@ namespace FluentOsdPro
             }
         }
 
+        public static bool IsThreeFingerDragEnabled
+        {
+            get => AppSettings.Current.ThreeFingerDragEnabled;
+            set
+            {
+                AppSettings.Current.ThreeFingerDragEnabled = value;
+                AppSettings.Current.Save();
+                TouchpadThreeFingerDragService.IsEnabled = value;
+
+                if (_trayMenuWindow != null)
+                {
+                    _trayMenuWindow.RefreshMenuState();
+                }
+                if (_settingsWindow != null && _settingsWindow.IsVisible)
+                {
+                    _settingsWindow.SyncFromCurrentSettings();
+                }
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args)
         {
@@ -523,6 +544,7 @@ namespace FluentOsdPro
                     SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
                     TaskbarMicaSync.Changed += OnTaskbarMicaChanged;
                     TaskbarMicaSync.Start();
+                    TouchpadThreeFingerDragService.Start();
                     HealTargetWindowsOnStartup();
                     EnsureKeyboardHookState("InitialStartup");
                     EvaluateForegroundState(GetForegroundWindow(), "InitialStartup");
@@ -548,6 +570,7 @@ namespace FluentOsdPro
                 finally
                 {
                     SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+                    TouchpadThreeFingerDragService.Stop();
                     TaskbarMicaSync.Changed -= OnTaskbarMicaChanged;
                     TaskbarMicaSync.Stop();
                     Cleanup();
@@ -1712,6 +1735,7 @@ namespace FluentOsdPro
         private static bool ShouldKeyboardHookBeActive()
         {
             return _isGuardEnabled ||
+                   AppSettings.Current.ThreeFingerDragEnabled ||
                    AppSettings.Current.CapsLockFlyoutEnabled ||
                    AppSettings.Current.ImeFlyoutEnabled ||
                    AppSettings.Current.BoundaryFeedbackStyle != DesktopBoundaryFeedbackStyle.None;
@@ -2007,6 +2031,8 @@ namespace FluentOsdPro
 
                     if (isDown)
                     {
+                        TouchpadThreeFingerDragService.ReleaseRelayBeforeKeystroke();
+
                         if (isShiftVk)
                         {
                             if (!_hookShiftDown)
@@ -2474,6 +2500,12 @@ namespace FluentOsdPro
         public static void LogInfo(string message)
         {
             WriteLog("INFO", message);
+        }
+
+        public static void LogInfoAsync(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return;
+            ThreadPool.QueueUserWorkItem(state => WriteLog("INFO", (string)state), message);
         }
 
         public static void LogError(string message, Exception ex)

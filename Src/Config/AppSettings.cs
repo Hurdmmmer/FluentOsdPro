@@ -40,6 +40,12 @@ namespace FluentOsdPro
         None = 3              // 关闭 (disabled)
     }
 
+    internal enum TouchpadReleaseMode
+    {
+        SmartZeroStick = 0, // 普通拖窗 0ms 即抬即放；仅触控板边缘或 I-Beam 文本选区支持短时换气且单指一动立刻释放
+        InstantRelease = 1  // 全场景抬起任意手指 0ms 立即释放左键
+    }
+
     internal sealed class AppSettings
     {
         private static readonly object SyncLock = new object();
@@ -50,8 +56,13 @@ namespace FluentOsdPro
         public bool CapsLockFlyoutEnabled { get; set; } = true;
         public bool WallpaperColorSyncEnabled { get; set; } = true;
         public int OsdTransparency { get; set; } = 30;
+        public int OsdScalePercent { get; set; } = 135;
+        public int OsdDisplayDurationMs { get; set; } = 1800;
         public OsdAnimationStyle StatusOsdAnimationStyle { get; set; } = OsdAnimationStyle.SpringPop;
         public DesktopBoundaryFeedbackStyle BoundaryFeedbackStyle { get; set; } = DesktopBoundaryFeedbackStyle.RubberBandBounce;
+        public bool ThreeFingerDragEnabled { get; set; } = true;
+        public int ThreeFingerDragSensitivity { get; set; } = 100;
+        public TouchpadReleaseMode ThreeFingerReleaseMode { get; set; } = TouchpadReleaseMode.SmartZeroStick;
         public AppLanguage Language { get; set; } = AppLanguage.Auto;
 
         public bool OsdAnimationEnabled
@@ -118,11 +129,25 @@ namespace FluentOsdPro
                 settings.ImeFlyoutEnabled = ReadBool(json, "ImeFlyoutEnabled", true);
                 settings.CapsLockFlyoutEnabled = ReadBool(json, "CapsLockFlyoutEnabled", true);
                 settings.WallpaperColorSyncEnabled = ReadBool(json, "WallpaperColorSyncEnabled", true);
+
                 string transStr = ReadString(json, "OsdTransparency", "30");
                 if (int.TryParse(transStr, out int parsedTrans))
                 {
                     settings.OsdTransparency = Math.Max(0, Math.Min(100, parsedTrans));
                 }
+
+                string scaleStr = ReadString(json, "OsdScalePercent", "135");
+                if (int.TryParse(scaleStr, out int parsedScale))
+                {
+                    settings.OsdScalePercent = Math.Max(80, Math.Min(220, parsedScale));
+                }
+
+                string durStr = ReadString(json, "OsdDisplayDurationMs", "1800");
+                if (int.TryParse(durStr, out int parsedDur))
+                {
+                    settings.OsdDisplayDurationMs = Math.Max(800, Math.Min(4000, parsedDur));
+                }
+
                 bool animEnabled = ReadBool(json, "OsdAnimationEnabled", true);
                 settings.StatusOsdAnimationStyle = animEnabled ? OsdAnimationStyle.SpringPop : OsdAnimationStyle.None;
 
@@ -172,6 +197,26 @@ namespace FluentOsdPro
                 {
                     settings.BoundaryFeedbackStyle = (DesktopBoundaryFeedbackStyle)boundaryInt;
                 }
+
+                settings.ThreeFingerDragEnabled = ReadBool(json, "ThreeFingerDragEnabled", true);
+
+                string tfdSensStr = ReadString(json, "ThreeFingerDragSensitivity", "100");
+                if (int.TryParse(tfdSensStr, out int parsedSens))
+                {
+                    settings.ThreeFingerDragSensitivity = Math.Max(40, Math.Min(220, parsedSens));
+                }
+
+                string tfdRelStr = ReadString(json, "ThreeFingerReleaseMode", "SmartZeroStick");
+                if (Enum.TryParse(tfdRelStr, true, out TouchpadReleaseMode parsedRel) &&
+                    Enum.IsDefined(typeof(TouchpadReleaseMode), parsedRel))
+                {
+                    settings.ThreeFingerReleaseMode = parsedRel;
+                }
+                else if (int.TryParse(tfdRelStr, out int relInt) &&
+                         Enum.IsDefined(typeof(TouchpadReleaseMode), relInt))
+                {
+                    settings.ThreeFingerReleaseMode = (TouchpadReleaseMode)relInt;
+                }
             }
             catch (Exception ex)
             {
@@ -201,10 +246,15 @@ namespace FluentOsdPro
                     sb.AppendLine("  \"CapsLockFlyoutEnabled\": " + (CapsLockFlyoutEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"WallpaperColorSyncEnabled\": " + (WallpaperColorSyncEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"OsdTransparency\": " + OsdTransparency.ToString() + ",");
+                    sb.AppendLine("  \"OsdScalePercent\": " + OsdScalePercent.ToString() + ",");
+                    sb.AppendLine("  \"OsdDisplayDurationMs\": " + OsdDisplayDurationMs.ToString() + ",");
                     sb.AppendLine("  \"OsdAnimationEnabled\": " + (OsdAnimationEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"StatusOsdAnimationStyle\": \"" + StatusOsdAnimationStyle.ToString() + "\",");
                     sb.AppendLine("  \"StatusOsdPosition\": \"" + StatusOsdPosition.ToString() + "\",");
                     sb.AppendLine("  \"BoundaryFeedbackStyle\": \"" + BoundaryFeedbackStyle.ToString() + "\",");
+                    sb.AppendLine("  \"ThreeFingerDragEnabled\": " + (ThreeFingerDragEnabled ? "true" : "false") + ",");
+                    sb.AppendLine("  \"ThreeFingerDragSensitivity\": " + ThreeFingerDragSensitivity.ToString() + ",");
+                    sb.AppendLine("  \"ThreeFingerReleaseMode\": \"" + ThreeFingerReleaseMode.ToString() + "\",");
                     sb.AppendLine("  \"Language\": \"" + Language.ToString() + "\"");
                     sb.AppendLine("}");
 

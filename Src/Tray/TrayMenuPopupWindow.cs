@@ -11,20 +11,24 @@ using Forms = System.Windows.Forms;
 namespace FluentOsdPro
 {
     /// <summary>
-    /// Minimalist 4-row tray popup window:
-    /// Row 1: ✓ 已启动 UU / VDI 拦截
-    /// Row 2: 打开设置...
-    /// Row 3: ✓ 开机自动启动
-    /// Row 4: 退出
+    /// Minimalist 5-row tray popup window:
+    /// Row 1: ✓ 已启用触控板三指拖移
+    /// Row 2: ✓ 已启动 UU / VDI 拦截
+    /// Row 3: ⚙ 打开设置控制台...
+    /// Row 4: ✓ 开机自动启动
+    /// Row 5: 退出
     /// </summary>
     internal sealed class TrayMenuPopupWindow : Window
     {
         private readonly Border _cardBorder;
+        private readonly Border _rowTouchpad;
         private readonly Border _rowGuard;
         private readonly Border _rowSettings;
         private readonly Border _rowAutoStart;
         private readonly Border _rowExit;
 
+        private readonly TextBlock _checkTouchpad;
+        private readonly TextBlock _textTouchpad;
         private readonly TextBlock _checkGuard;
         private readonly TextBlock _textGuard;
         private readonly TextBlock _iconSettings;
@@ -57,7 +61,7 @@ namespace FluentOsdPro
         public TrayMenuPopupWindow()
         {
             Title = "FluentOsdPro_Menu";
-            Width = 240;
+            Width = 248;
             SizeToContent = SizeToContent.Height;
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
@@ -87,6 +91,14 @@ namespace FluentOsdPro
             StackPanel rootStack = new StackPanel
             {
                 Orientation = Orientation.Vertical
+            };
+
+            _rowTouchpad = CreateMenuRow(out _checkTouchpad, out _textTouchpad);
+            _rowTouchpad.MouseLeftButtonUp += (s, e) =>
+            {
+                Program.IsThreeFingerDragEnabled = !Program.IsThreeFingerDragEnabled;
+                RefreshMenuState();
+                HideMenuAndRestoreFocus("ToggleTouchpadDrag");
             };
 
             _rowGuard = CreateMenuRow(out _checkGuard, out _textGuard);
@@ -125,6 +137,7 @@ namespace FluentOsdPro
                 Application.Current.Shutdown();
             };
 
+            rootStack.Children.Add(_rowTouchpad);
             rootStack.Children.Add(_rowGuard);
             rootStack.Children.Add(_rowSettings);
             rootStack.Children.Add(_rowAutoStart);
@@ -217,11 +230,13 @@ namespace FluentOsdPro
 
                 Brush primaryText = new SolidColorBrush(Color.FromRgb(243, 244, 246));
                 Brush checkBrush = new SolidColorBrush(Color.FromRgb(96, 205, 255));
+                _textTouchpad.Foreground = primaryText;
                 _textGuard.Foreground = primaryText;
                 _textSettings.Foreground = primaryText;
                 _iconSettings.Foreground = primaryText;
                 _textAutoStart.Foreground = primaryText;
                 _textExit.Foreground = primaryText;
+                _checkTouchpad.Foreground = checkBrush;
                 _checkGuard.Foreground = checkBrush;
                 _checkAutoStart.Foreground = checkBrush;
             }
@@ -234,26 +249,30 @@ namespace FluentOsdPro
 
                 Brush primaryText = new SolidColorBrush(Color.FromRgb(28, 30, 33));
                 Brush checkBrush = new SolidColorBrush(Color.FromRgb(0, 103, 192));
+                _textTouchpad.Foreground = primaryText;
                 _textGuard.Foreground = primaryText;
                 _textSettings.Foreground = primaryText;
                 _iconSettings.Foreground = primaryText;
                 _textAutoStart.Foreground = primaryText;
                 _textExit.Foreground = primaryText;
+                _checkTouchpad.Foreground = checkBrush;
                 _checkGuard.Foreground = checkBrush;
                 _checkAutoStart.Foreground = checkBrush;
             }
 
             if (isChinese)
             {
+                _textTouchpad.Text = "触控板三指拖移";
                 _textGuard.Text = "已启动 UU / VDI 拦截";
-                _textSettings.Text = "设置与切换动画...";
+                _textSettings.Text = "打开设置控制台...";
                 _textAutoStart.Text = "开机自动启动";
                 _textExit.Text = "退出";
             }
             else
             {
+                _textTouchpad.Text = "Three-Finger Drag";
                 _textGuard.Text = "Enable UU / VDI Guard";
-                _textSettings.Text = "Settings & Animations...";
+                _textSettings.Text = "Open Settings Console...";
                 _textAutoStart.Text = "Start with Windows";
                 _textExit.Text = "Exit";
             }
@@ -269,6 +288,7 @@ namespace FluentOsdPro
 
         public void RefreshMenuState()
         {
+            _checkTouchpad.Visibility = Program.IsThreeFingerDragEnabled ? Visibility.Visible : Visibility.Hidden;
             _checkGuard.Visibility = Program.IsGuardEnabled ? Visibility.Visible : Visibility.Hidden;
             _checkAutoStart.Visibility = AutoStartManager.IsAutoStartEnabled() ? Visibility.Visible : Visibility.Hidden;
         }
@@ -295,7 +315,6 @@ namespace FluentOsdPro
             IntPtr hwnd = new WindowInteropHelper(this).EnsureHandle();
             if (hwnd != IntPtr.Zero && !IsVisible)
             {
-                // Pre-place onto target monitor before Show/UpdateLayout so PerMonitorV2 scales ActualWidth/Height cleanly
                 SetWindowPos(
                     hwnd,
                     IntPtr.Zero,
@@ -310,7 +329,7 @@ namespace FluentOsdPro
             UpdateLayout();
 
             double menuW = ActualWidth > 0 ? ActualWidth : Width;
-            double menuH = ActualHeight > 0 ? ActualHeight : 165;
+            double menuH = ActualHeight > 0 ? ActualHeight : 196;
             int menuWPx = Math.Max(1, (int)Math.Round(menuW * dpiX));
             int menuHPx = Math.Max(1, (int)Math.Round(menuH * dpiY));
             int margin4Px = Math.Max(2, (int)Math.Round(4.0 * dpiX));
@@ -319,7 +338,6 @@ namespace FluentOsdPro
             int offset18Px = (int)Math.Round(18.0 * dpiX);
             int edgeThresholdPx = (int)Math.Round(96.0 * Math.Max(dpiX, dpiY));
 
-            // Detect which of the 4 edges (Left / Top / Right / Bottom) the cursor/taskbar is near
             int distLeft = Math.Abs(cursorX - bounds.Left);
             int distRight = Math.Abs(bounds.Right - cursorX);
             int distTop = Math.Abs(cursorY - bounds.Top);
@@ -332,7 +350,6 @@ namespace FluentOsdPro
 
             if (minHoriz < minVert && minHoriz < edgeThresholdPx)
             {
-                // Vertical taskbar on Right or Left edge
                 if (distRight <= distLeft)
                 {
                     int rightLimit = Math.Min(workArea.Right - margin4Px, cursorX - gap10Px);
@@ -346,13 +363,11 @@ namespace FluentOsdPro
             }
             else if (distTop < distBottom && distTop < edgeThresholdPx)
             {
-                // Top-edge taskbar: place popup menu below the cursor/taskbar
                 targetLeftPx = cursorX - menuWPx + offset18Px;
                 targetTopPx = Math.Max(workArea.Top + margin4Px, cursorY + gap10Px);
             }
             else
             {
-                // Bottom-edge taskbar (default): place popup menu above the cursor/taskbar
                 targetLeftPx = cursorX - menuWPx + offset18Px;
                 targetTopPx = cursorY - menuHPx - gap6Px;
             }
