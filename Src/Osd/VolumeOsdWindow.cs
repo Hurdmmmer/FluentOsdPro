@@ -1060,7 +1060,7 @@ namespace FluentOsdPro
         {
             bool isDark = ThemeService.IsSystemDarkTheme();
             bool isLight = !isDark;
-            bool enableAcrylic = ThemeService.IsSystemTransparencyEnabled();
+            bool enableAcrylic = NativeWindowStyler.ShouldUseAcrylicForDisplay(forceRefresh: force || forceResetAccent);
             Color accentColor = ThemeService.GetAccentColor();
             long micaSignature = TaskbarMicaSync.Signature;
 
@@ -1096,10 +1096,24 @@ namespace FluentOsdPro
 
             SolidColorBrush primaryBrush = CreateFrozenBrush(primaryColor);
 
-            _cardBorder.Background = enableAcrylic
-                ? Brushes.Transparent
-                : CreateFrozenBrush(ThemeService.GetOsdSurfaceColor(
-                    isDark, isLight ? Color.FromRgb(0xF9, 0xF9, 0xF9) : Color.FromRgb(0x2C, 0x2C, 0x2C)));
+            if (enableAcrylic)
+            {
+                Background = Brushes.Transparent;
+                _cardBorder.Background = Brushes.Transparent;
+                _cardBorder.BorderThickness = new Thickness(0);
+            }
+            else
+            {
+                Color rawSurface = ThemeService.GetOsdSurfaceColor(
+                    isDark, isLight ? Color.FromRgb(0xF9, 0xF9, 0xF9) : Color.FromRgb(0x2C, 0x2C, 0x2C));
+                SolidColorBrush solidSurface = CreateFrozenBrush(Color.FromRgb(rawSurface.R, rawSurface.G, rawSurface.B));
+                Background = solidSurface;
+                _cardBorder.Background = solidSurface;
+                _cardBorder.BorderThickness = new Thickness(1);
+                _cardBorder.BorderBrush = CreateFrozenBrush(isLight
+                    ? Color.FromArgb(0x24, 0, 0, 0)
+                    : Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF));
+            }
 
             _headerIconGlyph.Foreground = primaryBrush;
             _titleBlock.Foreground = primaryBrush;

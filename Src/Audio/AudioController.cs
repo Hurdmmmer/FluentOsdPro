@@ -14,7 +14,9 @@ namespace FluentOsdPro
     internal static class AudioDeviceSwitcher
     {
         private const int EDataFlowRender = 0;      // eRender
+        private const int ERoleConsole = 0;         // eConsole
         private const int ERoleMultimedia = 1;      // eMultimedia
+        private const int ERoleCommunications = 2;  // eCommunications
         private const int DeviceStateActive = 0x1;  // DEVICE_STATE_ACTIVE
         private const int StgmRead = 0;             // STGM_READ
         private const uint ClsCtxAll = 0x17;        // CLSCTX_ALL
@@ -148,7 +150,8 @@ namespace FluentOsdPro
                 List<AudioDeviceInfo> devices = GetActiveRenderDevices(enumerator);
                 if (devices.Count == 0)
                 {
-                    Program.LogError("No active render devices found.", null);
+                    string fallbackCurrent = GetDefaultDeviceFriendlyName(enumerator);
+                    Program.LogError("No active non-virtual render devices found for switching (current default=" + (fallbackCurrent ?? "<none>") + ").", null);
                     return null;
                 }
 
@@ -238,11 +241,12 @@ namespace FluentOsdPro
 
         private static List<AudioDeviceInfo> GetActiveRenderDevices(IMMDeviceEnumerator enumerator)
         {
-            List<AudioDeviceInfo> result = new List<AudioDeviceInfo>();
+            List<AudioDeviceInfo> hardwareDevices = new List<AudioDeviceInfo>();
+            List<AudioDeviceInfo> allDevices = new List<AudioDeviceInfo>();
             IMMDeviceCollection collection;
             if (enumerator.EnumAudioEndpoints(EDataFlowRender, DeviceStateActive, out collection) != 0 || collection == null)
             {
-                return result;
+                return hardwareDevices;
             }
 
             try
@@ -250,7 +254,7 @@ namespace FluentOsdPro
                 uint count;
                 if (collection.GetCount(out count) != 0)
                 {
-                    return result;
+                    return hardwareDevices;
                 }
 
                 for (uint i = 0; i < count; i++)
@@ -285,13 +289,16 @@ namespace FluentOsdPro
                             }
                         }
 
+                        AudioDeviceInfo info = new AudioDeviceInfo(id, name);
+                        allDevices.Add(info);
+
                         if (string.Equals(enumeratorName, "ROOT", StringComparison.OrdinalIgnoreCase) ||
                             string.Equals(enumeratorName, "SWD", StringComparison.OrdinalIgnoreCase))
                         {
                             continue;
                         }
 
-                        result.Add(new AudioDeviceInfo(id, name));
+                        hardwareDevices.Add(info);
                     }
                     finally
                     {
@@ -304,7 +311,9 @@ namespace FluentOsdPro
                 if (Marshal.IsComObject(collection)) Marshal.ReleaseComObject(collection);
             }
 
-            return result;
+            // When at least 2 physical render endpoints exist, prefer cycling physical devices;
+            // otherwise fall back to all active endpoints so remote/virtual or SWD audio devices remain switchable.
+            return hardwareDevices.Count >= 2 ? hardwareDevices : allDevices;
         }
 
         public static void LogAvailableDevices()
@@ -584,22 +593,47 @@ namespace FluentOsdPro
                 object client = new PolicyConfigClientComObject();
                 try
                 {
-                    int hr;
-                    try
+                    bool useWin10 = false;
+                    int[] roles = new[] { ERoleConsole, ERoleMultimedia, ERoleCommunications };
+                    bool consoleOk = false;
+                    bool multimediaOk = false;
+
+                    for (int i = 0; i < roles.Length; i++)
                     {
-                        hr = ((IPolicyConfig)client).SetDefaultEndpoint(deviceId, ERoleMultimedia);
-                    }
-                    catch (InvalidCastException)
-                    {
-                        hr = ((IPolicyConfigWin10)client).SetDefaultEndpoint(deviceId, ERoleMultimedia);
+                        int role = roles[i];
+                        int hr;
+                        if (!useWin10)
+                        {
+                            try
+                            {
+                                hr = ((IPolicyConfig)client).SetDefaultEndpoint(deviceId, role);
+                            }
+                            catch (InvalidCastException)
+                            {
+                                useWin10 = true;
+                                hr = ((IPolicyConfigWin10)client).SetDefaultEndpoint(deviceId, role);
+                            }
+                        }
+                        else
+                        {
+                            hr = ((IPolicyConfigWin10)client).SetDefaultEndpoint(deviceId, role);
+                        }
+
+                        if (hr != 0)
+                        {
+                            Program.LogError("SetDefaultEndpoint failed for role=" + role + ", hr=0x" + hr.ToString("X8"), null);
+                        }
+                        else if (role == ERoleConsole)
+                        {
+                            consoleOk = true;
+                        }
+                        else if (role == ERoleMultimedia)
+                        {
+                            multimediaOk = true;
+                        }
                     }
 
-                    if (hr != 0)
-                    {
-                        Program.LogError("SetDefaultEndpoint failed, hr=0x" + hr.ToString("X8"), null);
-                        return false;
-                    }
-                    return true;
+                    return consoleOk || multimediaOk;
                 }
                 finally
                 {

@@ -280,6 +280,7 @@ namespace FluentOsdPro
 
         private static bool _physWinDown;
         private static bool _physCtrlDown;
+        private static uint _swallowedAudioSwitchVk;
         private static bool _hookShiftDown;
         private static bool _hookShiftTapCandidate;
         private static bool _inDesktopSwitchSession;
@@ -2021,9 +2022,10 @@ namespace FluentOsdPro
                     }
                 }
 
-                // Gate IME OSD notifications on genuine physical IME-related keystrokes so mouse clicks
-                // or internal app focus changes never cause false-positive IME OSD popups
-                if ((flags & LLKHF_INJECTED) == 0 && (isDown || isUp))
+                // Allow both physical keyboard and remote desktop injected keystrokes to drive IME OSD,
+                // while still ignoring synthetic keystrokes emitted by FluentOsdPro itself.
+                bool isOwnInjected = (flags & LLKHF_INJECTED) != 0 && extraInfo == OurInjectedExtraInfo;
+                if (!isOwnInjected && (isDown || isUp))
                 {
                     bool isShiftVk = vkCode == 0x10 || vkCode == 0xA0 || vkCode == 0xA1;
                     bool wasStandaloneShiftTap = false;
@@ -2116,26 +2118,36 @@ namespace FluentOsdPro
                     }
                 }
 
+                // Global hotkey: Ctrl + Volume Up/Down -> cycle default audio output device
+                // Always active regardless of Remote/VDI Guard toggle so local output switching never breaks.
+                if (vkCode == VK_VOLUME_UP || vkCode == VK_VOLUME_DOWN)
+                {
+                    if (isDown && !_inDesktopSwitchSession)
+                    {
+                        bool ctrlHeld = IsKeyPhysicallyDown(VK_LCONTROL) || IsKeyPhysicallyDown(VK_RCONTROL) || IsKeyPhysicallyDown(VK_CONTROL);
+                        if (!ctrlHeld)
+                        {
+                            _physCtrlDown = false;
+                        }
+                        if (ctrlHeld)
+                        {
+                            _swallowedAudioSwitchVk = vkCode;
+                            AudioDeviceSwitcher.TriggerSwitch(vkCode == VK_VOLUME_UP);
+                            return (IntPtr)1;
+                        }
+                    }
+                    else if (isUp && _swallowedAudioSwitchVk == vkCode)
+                    {
+                        _swallowedAudioSwitchVk = 0;
+                        return (IntPtr)1;
+                    }
+                }
+
                 if (_isGuardEnabled)
                 {
                     // 1. Intercept Volume Keys (VK_VOLUME_UP / DOWN / MUTE) -> Local Audio
                     if (vkCode == VK_VOLUME_UP || vkCode == VK_VOLUME_DOWN || vkCode == VK_VOLUME_MUTE)
                     {
-                        // 1a. Ctrl + Volume Up/Down -> cycle default audio output device
-                        if (isDown && vkCode != VK_VOLUME_MUTE && !_inDesktopSwitchSession)
-                        {
-                            bool ctrlHeld = IsKeyPhysicallyDown(VK_LCONTROL) || IsKeyPhysicallyDown(VK_RCONTROL) || IsKeyPhysicallyDown(VK_CONTROL);
-                            if (!ctrlHeld)
-                            {
-                                _physCtrlDown = false;
-                            }
-                            if (ctrlHeld)
-                            {
-                                AudioDeviceSwitcher.TriggerSwitch(vkCode == VK_VOLUME_UP);
-                                return (IntPtr)1;
-                            }
-                        }
-
                         if (isDown)
                         {
                             IntPtr currentFg = GetForegroundWindow();

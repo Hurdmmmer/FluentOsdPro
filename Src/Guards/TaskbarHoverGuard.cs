@@ -150,7 +150,6 @@ namespace FluentOsdPro
         private static readonly IntPtr NonRudePropValue = new IntPtr(1);
         private static ITaskbarList2 _taskbarList2;
         private static IntPtr _lastCheckedTaskbarWakeupHwnd = IntPtr.Zero;
-        private static bool _lastCheckedTaskbarWakeupFullOrMax;
         private static bool _lastCheckedTaskbarRemoteSuppressed;
 
         private static bool IsRemoteDesktopOrVdiWindow(IntPtr hwnd)

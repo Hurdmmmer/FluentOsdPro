@@ -762,7 +762,7 @@ namespace FluentOsdPro
         {
             bool isDark = ThemeService.IsSystemDarkTheme();
             bool isLight = !isDark;
-            bool enableAcrylic = ThemeService.IsSystemTransparencyEnabled();
+            bool enableAcrylic = NativeWindowStyler.ShouldUseAcrylicForDisplay(forceRefresh: force || forceResetAccent);
             Color accentColor = ThemeService.GetAccentColor();
             long micaSignature = TaskbarMicaSync.Signature;
 
@@ -797,10 +797,24 @@ namespace FluentOsdPro
             bool currentEnabled = _lastStateEnabled ?? true;
             ApplyBadgeColors(currentEnabled);
 
-            _surface.Background = enableAcrylic
-                ? Brushes.Transparent
-                : CreateFrozenBrush(ThemeService.GetOsdSurfaceColor(
-                    isDark, isLight ? Color.FromRgb(0xFF, 0xFF, 0xFF) : Color.FromRgb(0x16, 0x17, 0x1A)));
+            if (enableAcrylic)
+            {
+                Background = Brushes.Transparent;
+                _surface.Background = Brushes.Transparent;
+                _surface.BorderThickness = new Thickness(0);
+            }
+            else
+            {
+                Color rawSurface = ThemeService.GetOsdSurfaceColor(
+                    isDark, isLight ? Color.FromRgb(0xFF, 0xFF, 0xFF) : Color.FromRgb(0x24, 0x25, 0x29));
+                SolidColorBrush solidSurface = CreateFrozenBrush(Color.FromRgb(rawSurface.R, rawSurface.G, rawSurface.B));
+                Background = solidSurface;
+                _surface.Background = solidSurface;
+                _surface.BorderThickness = new Thickness(1);
+                _surface.BorderBrush = CreateFrozenBrush(isLight
+                    ? Color.FromArgb(0x24, 0, 0, 0)
+                    : Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF));
+            }
 
             if (_hwnd != IntPtr.Zero &&
                 (force ||
