@@ -29,14 +29,17 @@ namespace FluentOsdPro.Touchpad
             AwaitingRelay = 3
         }
 
-        private const double BaseMickeysPerMm = 15.75;
-        private const double StartMoveThresholdMm = 0.30;
+        private const double BaseMickeysPerMm = 14.50;
+        private const double SlowBoostExtraMickeysPerMm = 8.00;
+        private const double SlowBoostTaperRangeMm = 1.80;
+        private const double StartMoveThresholdMm = 0.16;
         private const double TwoFingerScrollDetectMm = 0.45;
         private const double CancelMoveThresholdMm = 0.16;
         private const double MaxSingleFrameJumpMm = 6.5;
+        private const double RigidClusterMaxSpreadMm = 1.35;
         private const double TwoFingerDivergenceThresholdMm = 1.25;
-        private const double SlowDragPrevSpeedThresholdMm = 0.85;
-        private const double SingleContactSuddenSpikeMm = 2.60;
+        private const double SlowDragPrevSpeedThresholdMm = 0.75;
+        private const double SuddenGlitchSpikeMm = 2.15;
         private const double BorderAntiAccelMaxDeltaMm = 1.25;
         private const double BorderDampingFactor = 0.78;
 
@@ -79,6 +82,8 @@ namespace FluentOsdPro.Touchpad
         private int _prevContactCount;
         private readonly double[] _dxScratch = new double[4];
         private readonly double[] _dyScratch = new double[4];
+        private double _emaDxMm;
+        private double _emaDyMm;
         private double _prevStepSpeedMm;
         private double _lastNormX = 0.5;
         private double _lastNormY = 0.5;
@@ -452,6 +457,8 @@ namespace FluentOsdPro.Touchpad
             _batchMickeyX = 0;
             _batchMickeyY = 0;
             _batchQueuedFrames = 0;
+            _emaDxMm = 0.0;
+            _emaDyMm = 0.0;
             _prevStepSpeedMm = 0.0;
             ResetSingleFingerTracker();
             _lastFingerCountInDrag = 3;
@@ -492,6 +499,8 @@ namespace FluentOsdPro.Touchpad
             _phase = DragPhase.ActiveDrag;
 
             double startStepMm = Math.Sqrt((_pendingMmX * _pendingMmX) + (_pendingMmY * _pendingMmY));
+            _emaDxMm = _pendingMmX;
+            _emaDyMm = _pendingMmY;
             _prevStepSpeedMm = startStepMm;
             _sessionFrames = 1;
             _sessionTotalMmX = _pendingMmX;
@@ -640,6 +649,8 @@ namespace FluentOsdPro.Touchpad
                 CapturePrevContacts(contacts);
                 UpdateRepresentativeNorm(contacts);
                 _lastFingerCountInDrag = 3;
+                _emaDxMm = 0.0;
+                _emaDyMm = 0.0;
                 _prevStepSpeedMm = 0.0;
                 ResetSingleFingerTracker();
                 if (TouchpadNative.GetCursorPos(out TouchpadNative.POINT pt))
@@ -763,25 +774,31 @@ namespace FluentOsdPro.Touchpad
 
             if (matched >= 3)
             {
-                dxMm = Median3(_dxScratch[0], _dxScratch[1], _dxScratch[2]);
-                dyMm = Median3(_dyScratch[0], _dyScratch[1], _dyScratch[2]);
+                double spreadX = Max3(_dxScratch[0], _dxScratch[1], _dxScratch[2]) -
+                                 Min3(_dxScratch[0], _dxScratch[1], _dxScratch[2]);
+                double spreadY = Max3(_dyScratch[0], _dyScratch[1], _dyScratch[2]) -
+                                 Min3(_dyScratch[0], _dyScratch[1], _dyScratch[2]);
 
-                double maxDiff = Math.Max(
-                    Math.Max(Math.Abs(_dxScratch[0] - dxMm), Math.Abs(_dxScratch[1] - dxMm)),
-                    Math.Max(Math.Abs(_dxScratch[2] - dxMm), Math.Max(
-                        Math.Abs(_dyScratch[0] - dyMm),
-                        Math.Max(Math.Abs(_dyScratch[1] - dyMm), Math.Abs(_dyScratch[2] - dyMm)))));
-
-                if (maxDiff >= OutlierMonitorThresholdMm)
+                if (spreadX >= RigidClusterMaxSpreadMm || spreadY >= RigidClusterMaxSpreadMm)
                 {
+                    // Non-rigid inter-finger tear (e.g. 2 fingers swapped ContactId or capacitively merged):
+                    // Median3 fails when 2 of 3 contacts jump together, so pick the contact closest to smooth EMA velocity!
                     _sessionOutliersRejected++;
-                    if ((now - _lastSpikeLogTickMs) >= 120)
+                    SelectClosestToVelocity(3, out dxMm, out dyMm);
+
+                    if ((spreadX >= OutlierMonitorThresholdMm || spreadY >= OutlierMonitorThresholdMm) &&
+                        (now - _lastSpikeLogTickMs) >= 120)
                     {
                         _lastSpikeLogTickMs = now;
                         Program.LogInfoAsync(string.Format(
-                            "[Touchpad-Spike] Rejected 3-finger outlier diff={0:F2}mm median=({1:F2},{2:F2})",
-                            maxDiff, dxMm, dyMm));
+                            "[Touchpad-Spike] Rejected non-rigid 3-finger tear spread=({0:F2},{1:F2})mm kept=({2:F2},{3:F2})",
+                            spreadX, spreadY, dxMm, dyMm));
                     }
+                }
+                else
+                {
+                    dxMm = Median3(_dxScratch[0], _dxScratch[1], _dxScratch[2]);
+                    dyMm = Median3(_dyScratch[0], _dyScratch[1], _dyScratch[2]);
                 }
             }
             else if (matched == 2)
@@ -791,25 +808,32 @@ namespace FluentOsdPro.Touchpad
                 if (diverged)
                 {
                     _sessionOutliersRejected++;
+                    SelectClosestToVelocity(2, out dxMm, out dyMm);
                 }
-                dxMm = CoherentPair(_dxScratch[0], _dxScratch[1]);
-                dyMm = CoherentPair(_dyScratch[0], _dyScratch[1]);
+                else
+                {
+                    dxMm = 0.5 * (_dxScratch[0] + _dxScratch[1]);
+                    dyMm = 0.5 * (_dyScratch[0] + _dyScratch[1]);
+                }
             }
             else
             {
                 dxMm = _dxScratch[0];
                 dyMm = _dyScratch[0];
+            }
 
-                double stepMagSq = (dxMm * dxMm) + (dyMm * dyMm);
-                if (_prevStepSpeedMm < SlowDragPrevSpeedThresholdMm &&
-                    stepMagSq > (SingleContactSuddenSpikeMm * SingleContactSuddenSpikeMm))
-                {
-                    _sessionOutliersRejected++;
-                    _prevStepSpeedMm = Math.Sqrt(stepMagSq);
-                    dxMm = 0.0;
-                    dyMm = 0.0;
-                    return false;
-                }
+            // Universal 1-frame spike guard across 1/2/3 fingers:
+            // During slow precision dragging (< 0.75mm/frame), absorb an isolated 1-frame hardware jump (> 2.15mm);
+            // genuine fast flicks update _prevStepSpeedMm so frame 2+ flows immediately at 100% speed.
+            double stepMagSq = (dxMm * dxMm) + (dyMm * dyMm);
+            if (_prevStepSpeedMm < SlowDragPrevSpeedThresholdMm &&
+                stepMagSq > (SuddenGlitchSpikeMm * SuddenGlitchSpikeMm))
+            {
+                _sessionOutliersRejected++;
+                _prevStepSpeedMm = Math.Sqrt(stepMagSq);
+                dxMm = 0.0;
+                dyMm = 0.0;
+                return false;
             }
 
             if (Math.Abs(dxMm) > MaxSingleFrameJumpMm || Math.Abs(dyMm) > MaxSingleFrameJumpMm)
@@ -820,7 +844,9 @@ namespace FluentOsdPro.Touchpad
                 return false;
             }
 
-            _prevStepSpeedMm = Math.Sqrt((dxMm * dxMm) + (dyMm * dyMm));
+            _prevStepSpeedMm = Math.Sqrt(stepMagSq);
+            _emaDxMm = (_emaDxMm * 0.55) + (dxMm * 0.45);
+            _emaDyMm = (_emaDyMm * 0.55) + (dyMm * 0.45);
             return true;
         }
 
@@ -866,13 +892,36 @@ namespace FluentOsdPro.Touchpad
             return c;
         }
 
-        private static double CoherentPair(double a, double b)
+        private static double Min3(double a, double b, double c)
         {
-            if (Math.Abs(a - b) <= TwoFingerDivergenceThresholdMm)
+            return Math.Min(a, Math.Min(b, c));
+        }
+
+        private static double Max3(double a, double b, double c)
+        {
+            return Math.Max(a, Math.Max(b, c));
+        }
+
+        private void SelectClosestToVelocity(int count, out double bestDx, out double bestDy)
+        {
+            bestDx = _dxScratch[0];
+            bestDy = _dyScratch[0];
+            double bestErrSq = ((bestDx - _emaDxMm) * (bestDx - _emaDxMm)) +
+                               ((bestDy - _emaDyMm) * (bestDy - _emaDyMm));
+
+            for (int i = 1; i < count; i++)
             {
-                return 0.5 * (a + b);
+                double cx = _dxScratch[i];
+                double cy = _dyScratch[i];
+                double errSq = ((cx - _emaDxMm) * (cx - _emaDxMm)) +
+                               ((cy - _emaDyMm) * (cy - _emaDyMm));
+                if (errSq < bestErrSq)
+                {
+                    bestErrSq = errSq;
+                    bestDx = cx;
+                    bestDy = cy;
+                }
             }
-            return Math.Abs(a) <= Math.Abs(b) ? a : b;
         }
 
         private void CapturePrevContacts(List<TouchpadFingerPoint> contacts)
@@ -941,8 +990,15 @@ namespace FluentOsdPro.Touchpad
 
         private void QueueMillimeterDelta(double dxMm, double dyMm, double scale)
         {
-            double rawMickeyX = (dxMm * BaseMickeysPerMm * scale) + _mickeyCarryX;
-            double rawMickeyY = (dyMm * BaseMickeysPerMm * scale) + _mickeyCarryY;
+            // Smooth monotonic low-speed responsiveness boost:
+            // 22.5 mickeys/mm at fine micro-moves (< 0.1mm) tapering smoothly to 14.5 mickeys/mm at >= 1.8mm/frame,
+            // overcoming MouseSensitivity=8 low-speed deadzone while keeping fast swipes calm on SmoothMouseXCurve.
+            double stepMm = Math.Sqrt((dxMm * dxMm) + (dyMm * dyMm));
+            double taper = Math.Min(1.0, stepMm / SlowBoostTaperRangeMm);
+            double effectiveMickeysPerMm = BaseMickeysPerMm + (SlowBoostExtraMickeysPerMm * (1.0 - taper));
+
+            double rawMickeyX = (dxMm * effectiveMickeysPerMm * scale) + _mickeyCarryX;
+            double rawMickeyY = (dyMm * effectiveMickeysPerMm * scale) + _mickeyCarryY;
 
             int sendX = (int)Math.Round(rawMickeyX);
             int sendY = (int)Math.Round(rawMickeyY);
@@ -1094,6 +1150,8 @@ namespace FluentOsdPro.Touchpad
             _isTextSelectionSession = false;
             _lastFingerCountInDrag = 0;
             _prevContactCount = 0;
+            _emaDxMm = 0.0;
+            _emaDyMm = 0.0;
             _prevStepSpeedMm = 0.0;
             ResetSingleFingerTracker();
             _hasLastPostInjectCursorPt = false;
