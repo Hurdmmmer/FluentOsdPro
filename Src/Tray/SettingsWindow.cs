@@ -90,6 +90,7 @@ namespace FluentOsdPro
 
         // Controls - Page 0: OSD Flyouts
         private CheckBox _imeToggle;
+        private CheckBox _focusBadgeToggle;
         private CheckBox _capsToggle;
         private CheckBox _wallpaperColorToggle;
         private Slider _scaleSlider;
@@ -492,6 +493,7 @@ namespace FluentOsdPro
                 bool zh = ThemeService.IsSystemChinese();
 
                 if (_imeToggle != null) _imeToggle.IsChecked = s.ImeFlyoutEnabled;
+                if (_focusBadgeToggle != null) _focusBadgeToggle.IsChecked = s.FocusCaretBadgeEnabled;
                 if (_capsToggle != null) _capsToggle.IsChecked = s.CapsLockFlyoutEnabled;
                 if (_wallpaperColorToggle != null) _wallpaperColorToggle.IsChecked = s.WallpaperColorSyncEnabled;
 
@@ -1075,7 +1077,7 @@ namespace FluentOsdPro
             content.Children.Add(CreateToggleSettingCard(
                 "\uE8C1", iconFont,
                 zh ? "输入法状态提示浮窗" : "IME Status Flyout",
-                zh ? "主动按键切换中英文或日文模式时显示胶囊提示（点击输入框与切窗口保持静默）" : "Show Fluent capsule when toggling Chinese/English/Japanese input modes",
+                zh ? "主动按键切换中英文或日文模式时显示胶囊提示" : "Show Fluent capsule when toggling Chinese/English/Japanese input modes",
                 isDark, cardBrush, cardHoverBrush, cardStrokeBrush, accentColor,
                 out _imeToggle,
                 val =>
@@ -1083,6 +1085,18 @@ namespace FluentOsdPro
                     AppSettings.Current.ImeFlyoutEnabled = val;
                     AppSettings.Current.Save();
                     Program.EnsureKeyboardHookState("SettingsToggleImeFlyout");
+                }));
+
+            content.Children.Add(CreateToggleSettingCard(
+                "\uE932", iconFont,
+                zh ? "聚焦输入框迷你方块提示 (macOS 风格)" : "Focus Caret Mini Badge (macOS Style)",
+                zh ? "点入或切至可定位光标的输入框时在光标旁轻显单字小方块，开始打字立即隐藏；无明确光标时保持静默" : "Show a compact single-glyph badge near the caret when focusing a text input, auto-hiding on typing",
+                isDark, cardBrush, cardHoverBrush, cardStrokeBrush, accentColor,
+                out _focusBadgeToggle,
+                val =>
+                {
+                    AppSettings.Current.FocusCaretBadgeEnabled = val;
+                    AppSettings.Current.Save();
                 }));
 
             content.Children.Add(CreateToggleSettingCard(

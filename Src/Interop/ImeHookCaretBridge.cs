@@ -1,0 +1,651 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace FluentOsdPro
+{
+    /// <summary>
+    /// Generic, zero-hardcoding in-process IME caret sampler bridge.
+    /// Automatically attaches FluentOsdImeHook.dll (WH_CALLWNDPROC + WH_GETMESSAGE) on-demand ONLY to the UI thread
+    /// of foreground windows whose standard Win32/MSAA/UIA caret probes yield nothing (e.g. custom GPU terminals),
+    /// detaching immediately when switching back to standard apps.
+    /// </summary>
+    internal static class ImeHookCaretBridge
+    {
+        private const string SharedMapName = @"Local\FluentOsdPro_ImeCaret_v1";
+        private const string HookDllName = "FluentOsdImeHook.dll";
+        private const uint PageReadWrite = 0x04;
+        private const uint FileMapAllAccess = 0x000F001F;
+        private const uint SddlRevision1 = 1;
+        private const long ReuseMaxAgeMs = 30000L;
+        private const long LiveMaxAgeMs = 2200L;
+        private const int MaxWindowSizeDriftPx = 36;
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct ImeHookSharedState
+        {
+            public int Seq;
+            public int Version;
+            public ulong TargetHwnd;
+            public ulong SourceHwnd;
+            public int ScreenX;
+            public int ScreenY;
+            public int CaretHeight;
+            public int RelX;
+            public int RelY;
+            public int WinWidth;
+            public int WinHeight;
+            public int SourceKind;
+            public int LastCompStyle;
+            public int LastMsg;
+            public ulong LastSampleTickMs;
+            public ulong LastImeSampleTickMs;
+            public int TotalEvents;
+            public int ImeEvents;
+            public int ImmCtxNulls;
+            public int SampleHits;
+        }
+
+        private sealed class CachedHookRecord
+        {
+            public IntPtr TargetHwnd;
+            public int RelX;
+            public int RelY;
+            public int CaretHeight;
+            public int WinWidth;
+            public int WinHeight;
+            public int SourceKind;
+            public ulong SampleTickMs;
+            public ulong ImeSampleTickMs;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SecurityAttributes
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            public int bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Win32Rect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private delegate bool AttachToThreadDelegate(uint threadId, IntPtr targetRootHwnd);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void DetachHookDelegate();
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileMappingW(
+            IntPtr hFile,
+            ref SecurityAttributes lpFileMappingAttributes,
+            uint flProtect,
+            uint dwMaximumSizeHigh,
+            uint dwMaximumSizeLow,
+            string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr MapViewOfFile(
+            IntPtr hFileMappingObject,
+            uint dwDesiredAccess,
+            uint dwFileOffsetHigh,
+            uint dwFileOffsetLow,
+            UIntPtr dwNumberOfBytesToMap);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryW(string lpLibFileName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FreeLibrary(IntPtr hLibModule);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        [DllImport("kernel32.dll")]
+        private static extern ulong GetTickCount64();
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string StringSecurityDescriptor,
+            uint StringSDRevision,
+            out IntPtr SecurityDescriptor,
+            out uint SecurityDescriptorSize);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetWindowRect(IntPtr hWnd, out Win32Rect lpRect);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        private static readonly object SyncLock = new object();
+        private static readonly Dictionary<IntPtr, CachedHookRecord> PerWindowCache = new Dictionary<IntPtr, CachedHookRecord>();
+        private static readonly HashSet<IntPtr> AutoHookedWindows = new HashSet<IntPtr>();
+        private static readonly HashSet<string> ExcludedProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "explorer",
+            "dwm",
+            "SearchHost",
+            "StartMenuExperienceHost",
+            "ShellExperienceHost",
+            "TextInputHost",
+            "LockApp",
+            "ApplicationFrameHost",
+            "FluentOsdPro",
+            "GameViewer",
+            "uSmartView",
+            "uSmartView_VDI_Client",
+            "uSmartView_vdi_mc",
+            "uSmartView_VStart",
+            "VirtualAppVDI"
+        };
+
+        private static bool _initialized;
+        private static bool _available;
+        private static IntPtr _hMap = IntPtr.Zero;
+        private static IntPtr _pView = IntPtr.Zero;
+        private static IntPtr _hDll = IntPtr.Zero;
+        private static AttachToThreadDelegate _attachFn;
+        private static DetachHookDelegate _detachFn;
+        private static uint _attachedThreadId;
+        private static IntPtr _attachedHwnd = IntPtr.Zero;
+
+        private static bool IsEligibleForAutoHook(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                uint pid;
+                uint tid = GetWindowThreadProcessId(hwnd, out pid);
+                if (tid == 0 || pid == 0)
+                {
+                    return false;
+                }
+
+                StringBuilder sb = new StringBuilder(64);
+                if (GetClassName(hwnd, sb, sb.Capacity) > 0)
+                {
+                    string cls = sb.ToString();
+                    if (string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                        cls.IndexOf("snip-overlay", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return false;
+                    }
+                }
+
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById((int)pid))
+                {
+                    string name = p.ProcessName ?? string.Empty;
+                    if (string.IsNullOrEmpty(name) || ExcludedProcessNames.Contains(name))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool IsWindowKnownToNeedHook(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            lock (SyncLock)
+            {
+                return AutoHookedWindows.Contains(hwnd);
+            }
+        }
+
+        public static void MarkWindowAsStandardCaret(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            lock (SyncLock)
+            {
+                AutoHookedWindows.Remove(hwnd);
+                if (_attachedHwnd == hwnd && _attachedThreadId != 0)
+                {
+                    DetachLocked("StandardCaretSucceeded");
+                }
+            }
+        }
+
+        public static bool EnsureAttachedAndTryGetCaret(
+            IntPtr fg,
+            out ExactCaretAnchor anchor,
+            out string diagnostic)
+        {
+            anchor = default;
+            diagnostic = string.Empty;
+
+            if (fg == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            if (!_initialized)
+            {
+                Initialize();
+            }
+
+            lock (SyncLock)
+            {
+                if (!_available || _pView == IntPtr.Zero)
+                {
+                    diagnostic = "bridgeUnavailable";
+                    return false;
+                }
+
+                if (!IsEligibleForAutoHook(fg))
+                {
+                    diagnostic = "excludedProcess";
+                    return false;
+                }
+
+                AutoHookedWindows.Add(fg);
+                AttachLockedIfNeeded(fg);
+            }
+
+            return TryGetCaretForWindow(fg, out anchor, out diagnostic);
+        }
+
+        public static void Initialize()
+        {
+            lock (SyncLock)
+            {
+                if (_initialized)
+                {
+                    return;
+                }
+                _initialized = true;
+
+                try
+                {
+                    string dllPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, HookDllName);
+                    if (!File.Exists(dllPath))
+                    {
+                        Program.LogInfo("[ImeHook] Native hook DLL not present (" + dllPath + "); running in standard-API-only mode.");
+                        return;
+                    }
+
+                    if (!CreateLowIntegritySharedMemory())
+                    {
+                        return;
+                    }
+
+                    _hDll = LoadLibraryW(dllPath);
+                    if (_hDll == IntPtr.Zero)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        Program.LogInfo("[ImeHook] LoadLibraryW failed for " + dllPath + " (err=" + err + ")");
+                        return;
+                    }
+
+                    IntPtr pAttach = GetProcAddress(_hDll, "AttachToThread");
+                    IntPtr pDetach = GetProcAddress(_hDll, "DetachHook");
+                    if (pAttach == IntPtr.Zero || pDetach == IntPtr.Zero)
+                    {
+                        Program.LogInfo("[ImeHook] Missing exports in " + HookDllName);
+                        return;
+                    }
+
+                    _attachFn = Marshal.GetDelegateForFunctionPointer<AttachToThreadDelegate>(pAttach);
+                    _detachFn = Marshal.GetDelegateForFunctionPointer<DetachHookDelegate>(pDetach);
+                    _available = true;
+                    Program.LogInfo("[ImeHook] Initialized targeted IME caret bridge (" + HookDllName + ", sharedMap=" + SharedMapName + ").");
+                }
+                catch (Exception ex)
+                {
+                    Program.LogError("[ImeHook] Initialize failed", ex);
+                }
+            }
+        }
+
+        public static void SyncForForegroundWindow(IntPtr fg)
+        {
+            if (!_initialized)
+            {
+                Initialize();
+            }
+
+            lock (SyncLock)
+            {
+                if (!_available)
+                {
+                    return;
+                }
+
+                if (fg == IntPtr.Zero || !AutoHookedWindows.Contains(fg))
+                {
+                    if (_attachedThreadId != 0)
+                    {
+                        DetachLocked("ForegroundLeftAutoHookTarget");
+                    }
+                    return;
+                }
+
+                AttachLockedIfNeeded(fg);
+            }
+        }
+
+        private static void AttachLockedIfNeeded(IntPtr fg)
+        {
+            uint pid;
+            uint tid = GetWindowThreadProcessId(fg, out pid);
+            if (tid == 0)
+            {
+                return;
+            }
+
+            if (tid == _attachedThreadId && fg == _attachedHwnd)
+            {
+                return;
+            }
+
+            // Flush any valid sample into per-window cache before resetting shared counters
+            IngestSharedStateIntoCacheLocked();
+            ClearSharedCountersLocked();
+            bool ok = _attachFn(tid, fg);
+            if (ok)
+            {
+                _attachedThreadId = tid;
+                _attachedHwnd = fg;
+                Program.LogInfo("[ImeHook] Auto-attached to HWND=" + fg + " (PID=" + pid + ", TID=" + tid + ")");
+            }
+            else
+            {
+                int err = Marshal.GetLastWin32Error();
+                _attachedThreadId = 0;
+                _attachedHwnd = IntPtr.Zero;
+                Program.LogInfo("[ImeHook] AttachToThread failed for HWND=" + fg + " (PID=" + pid + ", TID=" + tid + ", err=" + err + ")");
+            }
+        }
+
+        public static bool TryGetCaretForWindow(
+            IntPtr fg,
+            out ExactCaretAnchor anchor,
+            out string diagnostic)
+        {
+            anchor = default;
+            diagnostic = string.Empty;
+
+            if (fg == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            if (!_initialized)
+            {
+                Initialize();
+            }
+
+            lock (SyncLock)
+            {
+                if (!_available || _pView == IntPtr.Zero)
+                {
+                    diagnostic = "bridgeUnavailable";
+                    return false;
+                }
+
+                ImeHookSharedState snap = IngestSharedStateIntoCacheLocked();
+
+                string stats = "ev=" + snap.TotalEvents +
+                               ",imeEv=" + snap.ImeEvents +
+                               ",nullCtx=" + snap.ImmCtxNulls +
+                               ",hits=" + snap.SampleHits +
+                               ",lastMsg=0x" + snap.LastMsg.ToString("X") +
+                               ",style=0x" + snap.LastCompStyle.ToString("X");
+
+                if (!PerWindowCache.TryGetValue(fg, out CachedHookRecord rec))
+                {
+                    diagnostic = "noSampleYet(" + stats + ")";
+                    return false;
+                }
+
+                ulong nowMs = GetTickCount64();
+                long ageMs = nowMs >= rec.SampleTickMs ? (long)(nowMs - rec.SampleTickMs) : 0L;
+                if (ageMs > ReuseMaxAgeMs)
+                {
+                    diagnostic = "expired(age=" + ageMs + "ms," + stats + ")";
+                    return false;
+                }
+
+                if (!GetWindowRect(fg, out Win32Rect curRect))
+                {
+                    diagnostic = "noWindowRect(" + stats + ")";
+                    return false;
+                }
+
+                int curW = curRect.Right - curRect.Left;
+                int curH = curRect.Bottom - curRect.Top;
+                if (Math.Abs(curW - rec.WinWidth) > MaxWindowSizeDriftPx ||
+                    Math.Abs(curH - rec.WinHeight) > MaxWindowSizeDriftPx)
+                {
+                    diagnostic = "windowResized(" + rec.WinWidth + "x" + rec.WinHeight + "->" + curW + "x" + curH + "," + stats + ")";
+                    return false;
+                }
+
+                int xPx = curRect.Left + rec.RelX;
+                int yPx = curRect.Top + rec.RelY;
+                if (xPx < curRect.Left + 4 || xPx > curRect.Right - 4 ||
+                    yPx < curRect.Top + 4 || yPx > curRect.Bottom - 4)
+                {
+                    diagnostic = "outOfBounds(" + xPx + "," + yPx + "," + stats + ")";
+                    return false;
+                }
+
+                string srcName = rec.SourceKind == 1 ? "ImmComp" : (rec.SourceKind == 2 ? "ImmCand" : "LocalCaret");
+                string modeName = ageMs <= LiveMaxAgeMs ? "ImeHook_Live_" + srcName : "ImeHook_ReuseRecent_" + srcName;
+                anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretHeight, modeName);
+                diagnostic = modeName + "(age=" + ageMs + "ms," + stats + ")";
+                return true;
+            }
+        }
+
+        public static void Shutdown()
+        {
+            lock (SyncLock)
+            {
+                if (_attachedThreadId != 0)
+                {
+                    DetachLocked("ProcessShutdown");
+                }
+
+                if (_pView != IntPtr.Zero)
+                {
+                    UnmapViewOfFile(_pView);
+                    _pView = IntPtr.Zero;
+                }
+                if (_hMap != IntPtr.Zero)
+                {
+                    CloseHandle(_hMap);
+                    _hMap = IntPtr.Zero;
+                }
+                if (_hDll != IntPtr.Zero)
+                {
+                    FreeLibrary(_hDll);
+                    _hDll = IntPtr.Zero;
+                }
+                _available = false;
+            }
+        }
+
+        private static void DetachLocked(string reason)
+        {
+            try
+            {
+                ImeHookSharedState snap = _pView != IntPtr.Zero ? IngestSharedStateIntoCacheLocked() : default;
+                _detachFn?.Invoke();
+                Program.LogInfo("[ImeHook] Detached from HWND=" + _attachedHwnd +
+                                " (TID=" + _attachedThreadId + ", Reason=" + reason +
+                                ", ev=" + snap.TotalEvents + ", imeEv=" + snap.ImeEvents +
+                                ", nullCtx=" + snap.ImmCtxNulls + ", hits=" + snap.SampleHits +
+                                ", lastPos=" + snap.ScreenX + "," + snap.ScreenY + ")");
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _attachedThreadId = 0;
+                _attachedHwnd = IntPtr.Zero;
+            }
+        }
+
+        private static ImeHookSharedState IngestSharedStateIntoCacheLocked()
+        {
+            if (_pView == IntPtr.Zero)
+            {
+                return default;
+            }
+
+            ImeHookSharedState snap = ReadSharedStateStableLocked();
+            if (snap.SampleHits > 0 && snap.TargetHwnd != 0 && snap.SourceKind > 0)
+            {
+                IntPtr recHwnd = new IntPtr(unchecked((long)snap.TargetHwnd));
+                PerWindowCache[recHwnd] = new CachedHookRecord
+                {
+                    TargetHwnd = recHwnd,
+                    RelX = snap.RelX,
+                    RelY = snap.RelY,
+                    CaretHeight = snap.CaretHeight >= 10 && snap.CaretHeight <= 120 ? snap.CaretHeight : 22,
+                    WinWidth = snap.WinWidth,
+                    WinHeight = snap.WinHeight,
+                    SourceKind = snap.SourceKind,
+                    SampleTickMs = snap.LastSampleTickMs,
+                    ImeSampleTickMs = snap.LastImeSampleTickMs
+                };
+            }
+            return snap;
+        }
+
+        private static void ClearSharedCountersLocked()
+        {
+            if (_pView == IntPtr.Zero)
+            {
+                return;
+            }
+
+            ImeHookSharedState empty = new ImeHookSharedState { Version = 1 };
+            Marshal.StructureToPtr(empty, _pView, false);
+        }
+
+        private static ImeHookSharedState ReadSharedStateStableLocked()
+        {
+            if (_pView == IntPtr.Zero)
+            {
+                return default;
+            }
+
+            for (int i = 0; i < 4; i++)
+            {
+                int seq1 = Marshal.ReadInt32(_pView, 0);
+                if ((seq1 & 1) != 0)
+                {
+                    continue;
+                }
+                ImeHookSharedState s = Marshal.PtrToStructure<ImeHookSharedState>(_pView);
+                int seq2 = Marshal.ReadInt32(_pView, 0);
+                if (seq1 == seq2)
+                {
+                    return s;
+                }
+            }
+
+            return Marshal.PtrToStructure<ImeHookSharedState>(_pView);
+        }
+
+        private static bool CreateLowIntegritySharedMemory()
+        {
+            // Grant Everyone + AppContainer full access and set Low Integrity mandatory label so
+            // Medium-integrity apps (e.g. Kero) can open and write to the mapping created by elevated FluentOsdPro.
+            const string sddl = "D:(A;;GA;;;WD)(A;;GA;;;AC)S:(ML;;NW;;;LW)";
+            IntPtr sdPtr = IntPtr.Zero;
+            try
+            {
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SddlRevision1, out sdPtr, out _))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    Program.LogInfo("[ImeHook] SDDL conversion failed (err=" + err + ")");
+                    return false;
+                }
+
+                SecurityAttributes sa = new SecurityAttributes
+                {
+                    nLength = Marshal.SizeOf(typeof(SecurityAttributes)),
+                    lpSecurityDescriptor = sdPtr,
+                    bInheritHandle = 0
+                };
+
+                int size = Marshal.SizeOf(typeof(ImeHookSharedState));
+                _hMap = CreateFileMappingW(
+                    new IntPtr(-1),
+                    ref sa,
+                    PageReadWrite,
+                    0,
+                    (uint)size,
+                    SharedMapName);
+                if (_hMap == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    Program.LogInfo("[ImeHook] CreateFileMappingW failed (err=" + err + ")");
+                    return false;
+                }
+
+                _pView = MapViewOfFile(_hMap, FileMapAllAccess, 0, 0, new UIntPtr((uint)size));
+                if (_pView == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    Program.LogInfo("[ImeHook] MapViewOfFile failed (err=" + err + ")");
+                    return false;
+                }
+
+                ClearSharedCountersLocked();
+                return true;
+            }
+            finally
+            {
+                if (sdPtr != IntPtr.Zero)
+                {
+                    LocalFree(sdPtr);
+                }
+            }
+        }
+    }
+}

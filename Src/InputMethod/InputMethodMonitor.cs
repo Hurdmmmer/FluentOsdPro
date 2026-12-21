@@ -136,6 +136,16 @@ namespace FluentOsdPro
             }
         }
 
+        public InputMethodSnapshot CaptureCurrentSnapshot()
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            return CaptureForegroundSnapshot();
+        }
+
         public void SyncBaselineSilently()
         {
             if (_disposed)

@@ -32,6 +32,24 @@ namespace FluentOsdPro
         public int StartTopPx => (int)Math.Round(StartTop * DpiScaleY);
     }
 
+    internal readonly struct ExactCaretAnchor
+    {
+        public ExactCaretAnchor(IntPtr hwnd, int xPx, int yPx, int heightPx, string strategy)
+        {
+            Hwnd = hwnd;
+            XPx = xPx;
+            YPx = yPx;
+            HeightPx = heightPx;
+            Strategy = strategy ?? string.Empty;
+        }
+
+        public IntPtr Hwnd { get; }
+        public int XPx { get; }
+        public int YPx { get; }
+        public int HeightPx { get; }
+        public string Strategy { get; }
+    }
+
     internal static class OsdPlacementService
     {
         private const uint MonitorDefaultToNearest = 0x00000002;
@@ -45,6 +63,7 @@ namespace FluentOsdPro
         private const int UiaTextPattern2Id = 10024;
         private const int UiaBoundingRectanglePropertyId = 30001;
         private const int UiaControlTypePropertyId = 30003;
+        private const int UiaIsReadOnlyAttributeId = 40015;
         private const double BottomScreenMinMarginDip = 28.0;
         private const double AboveTaskbarGapDip = 18.0;
         private const double CornerMarginDip = 24.0;
@@ -119,7 +138,13 @@ namespace FluentOsdPro
         private delegate int ComTextRangeExpandToEnclosingUnitDelegate(IntPtr thisPtr, int unit);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ComTextRangeGetAttributeValueDelegate(IntPtr thisPtr, int attributeId, IntPtr pRetValVariant);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int ComTextRangeGetBoundingRectanglesDelegate(IntPtr thisPtr, out IntPtr safeArray);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ComValuePatternGetIsReadOnlyDelegate(IntPtr thisPtr, out int isReadOnly);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int ComTextRangeMoveEndpointByUnitDelegate(IntPtr thisPtr, int endpoint, int unit, int count, out int moved);
@@ -274,67 +299,8 @@ namespace FluentOsdPro
         [DllImport("oleaut32.dll")]
         private static extern int SafeArrayDestroy(IntPtr psa);
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct BitmapInfoHeader
-        {
-            public uint biSize;
-            public int biWidth;
-            public int biHeight;
-            public ushort biPlanes;
-            public ushort biBitCount;
-            public uint biCompression;
-            public uint biSizeImage;
-            public int biXPelsPerMeter;
-            public int biYPelsPerMeter;
-            public uint biClrUsed;
-            public uint biClrImportant;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct BitmapInfo
-        {
-            public BitmapInfoHeader bmiHeader;
-            public uint bmiColors;
-        }
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetDC(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-
-        [DllImport("gdi32.dll")]
-        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-
-        [DllImport("gdi32.dll")]
-        private static extern bool DeleteDC(IntPtr hdc);
-
-        [DllImport("gdi32.dll")]
-        private static extern IntPtr CreateDIBSection(
-            IntPtr hdc,
-            ref BitmapInfo pbmi,
-            uint iUsage,
-            out IntPtr ppvBits,
-            IntPtr hSection,
-            uint dwOffset);
-
-        [DllImport("gdi32.dll")]
-        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
-
-        [DllImport("gdi32.dll")]
-        private static extern bool DeleteObject(IntPtr hObject);
-
-        [DllImport("gdi32.dll")]
-        private static extern bool BitBlt(
-            IntPtr hdcDest,
-            int nXDest,
-            int nYDest,
-            int nWidth,
-            int nHeight,
-            IntPtr hdcSrc,
-            int nXSrc,
-            int nYSrc,
-            uint dwRop);
+        [DllImport("oleaut32.dll")]
+        private static extern int VariantClear(IntPtr pvarg);
 
         public static OsdPlacement Calculate(
             Visual visual,
@@ -513,6 +479,145 @@ namespace FluentOsdPro
             }
 
             return new OsdPlacement(Math.Round(left), Math.Round(finalTop), Math.Round(startTop), dpiX, dpiY);
+        }
+
+        /// <summary>
+        /// Resolves exact screen placement for a compact macOS-style caret badge directly from a pre-verified
+        /// physical text caret coordinate without re-querying UIA on the UI thread.
+        /// </summary>
+        public static OsdPlacement CalculateAtExactCaret(
+            double widthDip,
+            double heightDip,
+            ExactCaretAnchor anchor)
+        {
+            double dpiX = 1.0;
+            double dpiY = 1.0;
+            Rect monitorBoundsDip = SystemParameters.WorkArea;
+            double taskbarBottomInsetDip = 0.0;
+
+            IntPtr hMon = MonitorFromPoint(new Win32Point { X = anchor.XPx, Y = anchor.YPx }, MonitorDefaultToNearest);
+            if (hMon == IntPtr.Zero)
+            {
+                hMon = ResolveActiveMonitor();
+            }
+
+            if (hMon != IntPtr.Zero)
+            {
+                try
+                {
+                    if (GetDpiForMonitor(hMon, 0, out uint monDpiX, out uint monDpiY) == 0 &&
+                        monDpiX > 0 && monDpiY > 0)
+                    {
+                        dpiX = monDpiX / 96.0;
+                        dpiY = monDpiY / 96.0;
+                    }
+                }
+                catch
+                {
+                }
+
+                Win32MonitorInfo mi = new Win32MonitorInfo { cbSize = Marshal.SizeOf(typeof(Win32MonitorInfo)) };
+                if (GetMonitorInfo(hMon, ref mi))
+                {
+                    double mLeft = mi.rcMonitor.Left / dpiX;
+                    double mTop = mi.rcMonitor.Top / dpiY;
+                    double mWidth = Math.Max(320.0, (mi.rcMonitor.Right - mi.rcMonitor.Left) / dpiX);
+                    double mHeight = Math.Max(200.0, (mi.rcMonitor.Bottom - mi.rcMonitor.Top) / dpiY);
+                    monitorBoundsDip = new Rect(mLeft, mTop, mWidth, mHeight);
+                    taskbarBottomInsetDip = GetVisibleBottomTaskbarInsetDip(hMon, ref mi, dpiY);
+                }
+            }
+
+            double anchorXDip = anchor.XPx / dpiX;
+            double anchorYDip = anchor.YPx / dpiY;
+            double anchorHDip = Math.Max(14.0, anchor.HeightPx / dpiY);
+
+            double minLeft = monitorBoundsDip.Left + 8.0;
+            double maxLeft = Math.Max(minLeft, monitorBoundsDip.Right - widthDip - 8.0);
+
+            double left = anchorXDip + 4.0;
+            if (left + widthDip > monitorBoundsDip.Right - 8.0)
+            {
+                left = anchorXDip - widthDip - 6.0;
+            }
+            if (left < minLeft) left = minLeft;
+            if (left > maxLeft) left = maxLeft;
+
+            // Place cleanly right above the caret (5 DIP gap); flip below only near top edge
+            double finalTop = anchorYDip - heightDip - 5.0;
+            if (finalTop < monitorBoundsDip.Top + 8.0)
+            {
+                finalTop = anchorYDip + anchorHDip + 5.0;
+            }
+
+            double minTop = monitorBoundsDip.Top + 8.0;
+            double maxTop = Math.Max(minTop, monitorBoundsDip.Bottom - taskbarBottomInsetDip - heightDip - 8.0);
+            if (finalTop < minTop) finalTop = minTop;
+            if (finalTop > maxTop) finalTop = maxTop;
+
+            double startTop = Math.Min(maxTop, finalTop + CursorSlideOffsetDip);
+            return new OsdPlacement(Math.Round(left), Math.Round(finalTop), Math.Round(startTop), dpiX, dpiY);
+        }
+
+        /// <summary>
+        /// Resolves an explicitly located text caret (via cache, standard Win32/MSAA/UIA, or targeted IME hook)
+        /// for active IME/CapsLock switching so the OSD can render as a compact caret badge when anchored,
+        /// or fall back cleanly to a full bottom-center capsule when no caret exists.
+        /// </summary>
+        public static bool TryResolveExactCaretForActiveOsd(out ExactCaretAnchor anchor)
+        {
+            anchor = default;
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            if (TryGetTextCaretPhysicalPoint(out int xPx, out int yPx, out int hPx))
+            {
+                string strat;
+                lock (_caretCacheLock)
+                {
+                    strat = _lastCaretStrategy ?? string.Empty;
+                }
+                anchor = new ExactCaretAnchor(fg, xPx, yPx, hPx, strat);
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Runs on a background MTA thread to determine whether the foreground window currently has a
+        /// confirmed, explicitly locatable text caret or editable input control. Returns false silently
+        /// for desktop, non-editable UI, or custom GPU canvas windows without standard caret APIs (e.g. MyGo/Kero).
+        /// </summary>
+        public static bool TryComputeExactTextCaretForFocusBadge(IntPtr fg, out ExactCaretAnchor anchor)
+        {
+            anchor = default;
+            if (fg == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            if (TryComputeTextCaretPhysicalPoint(fg, out int cx, out int cy, out int ch, out string strategy))
+            {
+                lock (_caretCacheLock)
+                {
+                    _lastCaretLookupFg = fg;
+                    _lastCaretLookupTick = Program.MonotonicTickMs();
+                    _lastCaretLookupSuccess = true;
+                    _lastCaretXPx = cx;
+                    _lastCaretYPx = cy;
+                    _lastCaretHeightPx = ch;
+                    _lastCaretStrategy = strategy;
+                }
+
+                anchor = new ExactCaretAnchor(fg, cx, cy, ch, strategy);
+                return true;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -801,20 +906,29 @@ namespace FluentOsdPro
             IntPtr focusHwnd = hasGuiInfo && guiInfo.hwndFocus != IntPtr.Zero ? guiInfo.hwndFocus : fg;
             List<IntPtr> childRenderWindows = CollectRelevantChildWindows(fg);
             string fgClassName = GetWindowClassNameSafe(fg);
-            bool isCustomGpuCanvasNoStandardCaret =
-                fgClassName.IndexOf("MyGo", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                GetWindowClassNameSafe(focusHwnd).IndexOf("MyGo", StringComparison.OrdinalIgnoreCase) >= 0;
 
-            if (isCustomGpuCanvasNoStandardCaret)
+            // Fast path: if this window was already identified as lacking standard caret APIs,
+            // query its live in-process IME hook sample first in 0ms without re-walking an empty UIA tree!
+            if (ImeHookCaretBridge.IsWindowKnownToNeedHook(fg))
             {
-                // Custom GPU-rendered terminals without standard Win32/MSAA/UIA TextPattern carets:
-                // cleanly return false in 0ms so OsdPlacementService displays steadily at BottomCenter (never guessing colors/pixels).
+                if (ImeHookCaretBridge.EnsureAttachedAndTryGetCaret(fg, out ExactCaretAnchor fastHookAnchor, out string fastDiag))
+                {
+                    xPx = fastHookAnchor.XPx;
+                    yPx = fastHookAnchor.YPx;
+                    heightPx = fastHookAnchor.HeightPx;
+                    strategy = fastHookAnchor.Strategy;
+                    Program.LogInfo("[OSD-Caret] Auto ImeHook hit: " + fastDiag + " for HWND=" + fg + " (" + fgClassName + ")");
+                    return true;
+                }
+
+                Program.LogInfo("[OSD-Caret] Auto ImeHook miss: " + fastDiag + " for HWND=" + fg + " (" + fgClassName + ")");
                 return false;
             }
 
-            // 2. MSAA OBJID_CARET (works in Win32, Office, and Chromium/Electron AXSystemCaretWin once warmed)
+            // 2. MSAA OBJID_CARET (works in Win32, Office, IDEA, and Chromium/Electron AXSystemCaretWin once warmed)
             if (TryGetMsaaCaretFromHierarchy(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out heightPx))
             {
+                ImeHookCaretBridge.MarkWindowAsStandardCaret(fg);
                 strategy = "MsaaCaret";
                 return true;
             }
@@ -875,11 +989,57 @@ namespace FluentOsdPro
             // 4. Re-check MSAA OBJID_CARET once more after UIA woke up the renderer
             if (TryGetMsaaCaretFromHierarchy(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out heightPx))
             {
+                ImeHookCaretBridge.MarkWindowAsStandardCaret(fg);
                 strategy = "MsaaCaretPostUia";
                 return true;
             }
 
+            // 5. Generic automatic on-demand fallback: standard Win32/MSAA/UIA yielded no caret on this foreground window.
+            //    Only attach our lightweight in-process IME hook if this window has no standard accessibility text tree
+            //    (avoiding attaching to browsers/desktop when the user simply clicked a non-editable area).
+            if (ShouldAutoAttachImeHookForWindow(fg, fgClassName))
+            {
+                if (ImeHookCaretBridge.EnsureAttachedAndTryGetCaret(fg, out ExactCaretAnchor autoHookAnchor, out string autoDiag))
+                {
+                    xPx = autoHookAnchor.XPx;
+                    yPx = autoHookAnchor.YPx;
+                    heightPx = autoHookAnchor.HeightPx;
+                    strategy = autoHookAnchor.Strategy;
+                    Program.LogInfo("[OSD-Caret] Auto ImeHook hit: " + autoDiag + " for HWND=" + fg + " (" + fgClassName + ")");
+                    return true;
+                }
+
+                Program.LogInfo("[OSD-Caret] Auto ImeHook armed/miss: " + autoDiag + " for HWND=" + fg + " (" + fgClassName + ")");
+            }
+
             return false;
+        }
+
+        private static bool ShouldAutoAttachImeHookForWindow(IntPtr fg, string fgClassName)
+        {
+            if (fg == IntPtr.Zero || string.IsNullOrEmpty(fgClassName))
+            {
+                return false;
+            }
+
+            // Browsers / Electron / WinUI / Office / Windows Terminal already expose standard UIA/MSAA carets
+            // when an editable input is focused; returning false on them simply means the user clicked non-editable UI!
+            if (fgClassName.IndexOf("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("MozillaWindowClass", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("CabinetWClass", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("Notepad", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("OpusApp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("XLMAIN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("SunAwtFrame", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            // Any other custom-rendered desktop window (Kero, WezTerm, Alacritty, custom GPU apps, etc.)
+            // automatically gets on-demand IMM32 caret sampling with zero app-specific hardcoding!
+            return true;
         }
 
         private static List<IntPtr> CollectRelevantChildWindows(IntPtr fg)
@@ -969,178 +1129,6 @@ namespace FluentOsdPro
             {
                 WarmUpSingleWindowAccessibility(children[i]);
             }
-
-            string fgCls = GetWindowClassNameSafe(fg);
-            bool isMyGo = fgCls.IndexOf("MyGo", StringComparison.OrdinalIgnoreCase) >= 0;
-
-            if (logDiagnostic || isMyGo)
-            {
-                try
-                {
-                    GetWindowRect(fg, out Win32Rect r);
-                    TryGetMsaaCaretRect(fg, ref r, out int cx, out int cy, out int ch);
-                    string childSummary = string.Empty;
-                    for (int i = 0; i < children.Count; i++)
-                    {
-                        IntPtr chHwnd = children[i];
-                        TryGetMsaaCaretRect(chHwnd, ref r, out int chX, out int chY, out int chH);
-                        childSummary += "[" + chHwnd + ":" + GetWindowClassNameSafe(chHwnd) + ",loc=" + chX + "," + chY + ",h=" + chH + "]";
-                    }
-                    if (children.Count == 0)
-                    {
-                        EnumChildWindows(fg, delegate(IntPtr c, IntPtr lp)
-                        {
-                            if (c != IntPtr.Zero && IsWindowVisible(c))
-                            {
-                                childSummary += "(" + c + ":" + GetWindowClassNameSafe(c) + ")";
-                            }
-                            return childSummary.Length < 180;
-                        }, IntPtr.Zero);
-                    }
-                    string procName = string.Empty;
-                    try
-                    {
-                        if (pid != 0)
-                        {
-                            using (System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById((int)pid))
-                            {
-                                procName = p.ProcessName ?? string.Empty;
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-
-                    // Disabled verbose UiaDiag full tree walk & disk logging on every WarmUp to avoid UI/hook latency.
-                }
-                catch
-                {
-                }
-            }
-        }
-
-        private static string InspectUiaTreeDiagnostic(IntPtr fg, IntPtr surfaceHwnd)
-        {
-            StringBuilder sb = new StringBuilder();
-            IntPtr uia = IntPtr.Zero;
-            IntPtr walker = IntPtr.Zero;
-            IntPtr rootEle = IntPtr.Zero;
-            try
-            {
-                Guid clsid8 = ClsidCUIAutomation8;
-                Guid iidUia = IidIUIAutomation;
-                int hr = CoCreateInstance(ref clsid8, IntPtr.Zero, ClsctxInprocServer, ref iidUia, out uia);
-                if (hr != 0 || uia == IntPtr.Zero)
-                {
-                    Guid clsidLegacy = ClsidCUIAutomation;
-                    hr = CoCreateInstance(ref clsidLegacy, IntPtr.Zero, ClsctxInprocServer, ref iidUia, out uia);
-                }
-
-                if (hr != 0 || uia == IntPtr.Zero)
-                {
-                    return "noUia";
-                }
-
-                ComElementFromHandleDelegate elemFromHandle = GetVtableDelegate<ComElementFromHandleDelegate>(uia, 6);
-                ComGetRawViewWalkerDelegate getRawWalker = GetVtableDelegate<ComGetRawViewWalkerDelegate>(uia, 14);
-                if (elemFromHandle(uia, surfaceHwnd, out rootEle) != 0 || rootEle == IntPtr.Zero ||
-                    getRawWalker(uia, out walker) != 0 || walker == IntPtr.Zero)
-                {
-                    return "noRoot";
-                }
-
-                ComTreeWalkerNavigateDelegate getLastChild = GetVtableDelegate<ComTreeWalkerNavigateDelegate>(walker, 5);
-                ComTreeWalkerNavigateDelegate getPrevSibling = GetVtableDelegate<ComTreeWalkerNavigateDelegate>(walker, 7);
-
-                Stack<IntPtr> stack = new Stack<IntPtr>();
-                if (getLastChild(walker, rootEle, out IntPtr lastChild) == 0 && lastChild != IntPtr.Zero)
-                {
-                    stack.Push(lastChild);
-                }
-
-                int total = 0;
-                int logged = 0;
-                while (stack.Count > 0 && total < 300)
-                {
-                    IntPtr curr = stack.Pop();
-                    total++;
-                    try
-                    {
-                        if (getPrevSibling(walker, curr, out IntPtr prev) == 0 && prev != IntPtr.Zero)
-                        {
-                            stack.Push(prev);
-                        }
-                        if (getLastChild(walker, curr, out IntPtr chLast) == 0 && chLast != IntPtr.Zero)
-                        {
-                            stack.Push(chLast);
-                        }
-
-                        ComGetCurrentControlTypeDelegate getCt = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(curr, 21);
-                        ComGetCurrentBoolPropertyDelegate getFocus = GetVtableDelegate<ComGetCurrentBoolPropertyDelegate>(curr, 26);
-                        ComGetCurrentBoolPropertyDelegate getFocusable = GetVtableDelegate<ComGetCurrentBoolPropertyDelegate>(curr, 27);
-                        ComGetCurrentBoundingRectDelegate getRect = GetVtableDelegate<ComGetCurrentBoundingRectDelegate>(curr, 43);
-                        ComGetCurrentPatternDelegate getPat = GetVtableDelegate<ComGetCurrentPatternDelegate>(curr, 16);
-
-                        getCt(curr, out int ct);
-                        getFocus(curr, out int hasFocus);
-                        getFocusable(curr, out int focusable);
-                        getRect(curr, out Win32Rect er);
-
-                        bool hasTp = false;
-                        if (getPat(curr, UiaTextPatternId, out IntPtr tp) == 0 && tp != IntPtr.Zero)
-                        {
-                            hasTp = true;
-                            Marshal.Release(tp);
-                        }
-                        bool hasVp = false;
-                        if (getPat(curr, UiaValuePatternId, out IntPtr vp) == 0 && vp != IntPtr.Zero)
-                        {
-                            hasVp = true;
-                            Marshal.Release(vp);
-                        }
-
-                        // Log elements from the bottom-right AND any element with focus/focusable/non-Button/non-Text
-                        bool interesting = total <= 16 ||
-                                           hasTp ||
-                                           hasVp ||
-                                           hasFocus != 0 ||
-                                           focusable != 0 ||
-                                           (ct != 50000 && ct != 50020);
-                        if (interesting && logged < 36)
-                        {
-                            logged++;
-                            sb.Append("n").Append(total).Append("(ct=").Append(ct)
-                              .Append(",f=").Append(hasFocus != 0 ? 1 : 0)
-                              .Append(",fa=").Append(focusable != 0 ? 1 : 0)
-                              .Append(",tp=").Append(hasTp ? 1 : 0)
-                              .Append(",vp=").Append(hasVp ? 1 : 0)
-                              .Append(",r=").Append(er.Left).Append(",").Append(er.Top)
-                              .Append(",").Append(er.Right - er.Left).Append("x").Append(er.Bottom - er.Top).Append(");");
-                        }
-                    }
-                    finally
-                    {
-                        Marshal.Release(curr);
-                    }
-                }
-                while (stack.Count > 0)
-                {
-                    Marshal.Release(stack.Pop());
-                }
-                sb.Insert(0, "total=" + total + ";");
-            }
-            catch (Exception ex)
-            {
-                sb.Append("err=").Append(ex.GetType().Name);
-            }
-            finally
-            {
-                if (rootEle != IntPtr.Zero) Marshal.Release(rootEle);
-                if (walker != IntPtr.Zero) Marshal.Release(walker);
-                if (uia != IntPtr.Zero) Marshal.Release(uia);
-            }
-            return sb.ToString();
         }
 
         private static void WarmUpSingleWindowAccessibility(IntPtr hwnd)
@@ -1541,9 +1529,48 @@ namespace FluentOsdPro
                 getFocus(uiaEle, out hasFocus);
             }
 
+            ComGetCurrentControlTypeDelegate getControlType = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(uiaEle, 21);
+            int controlTypeId = 0;
+            bool hasControlType = getControlType(uiaEle, out controlTypeId) == 0;
+            bool isTerminalHost = GetWindowClassNameSafe(GetForegroundWindow()).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            // macOS / InputSourcePro rule: reject non-editable UI controls (Hyperlink, Static Text, Button, TabItem, ListItem, Image, etc.)
+            if (hasControlType && IsNonEditableUiaControlType(controlTypeId))
+            {
+                return false;
+            }
+
             ComGetCurrentPatternDelegate getPattern = GetVtableDelegate<ComGetCurrentPatternDelegate>(uiaEle, 16);
             bool hasTextPattern = false;
             bool hasValuePattern = false;
+            bool isValueReadOnly = false;
+
+            // Check ValuePattern + IsReadOnly FIRST (Chrome/Edge hyperlinks expose ValuePattern with IsReadOnly=true!)
+            if (getPattern(uiaEle, UiaValuePatternId, out IntPtr valPattern) == 0 && valPattern != IntPtr.Zero)
+            {
+                hasValuePattern = true;
+                try
+                {
+                    // IUIAutomationValuePattern::get_CurrentIsReadOnly is vtable slot 5
+                    ComValuePatternGetIsReadOnlyDelegate getRo = GetVtableDelegate<ComValuePatternGetIsReadOnlyDelegate>(valPattern, 5);
+                    if (getRo(valPattern, out int roVal) == 0 && roVal != 0)
+                    {
+                        isValueReadOnly = true;
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    Marshal.Release(valPattern);
+                }
+
+                if (isValueReadOnly && !isTerminalHost)
+                {
+                    return false;
+                }
+            }
 
             // 1) IUIAutomationTextPattern2::GetCaretRange (UIA_TextPattern2Id = 10024, slot 10)
             if (getPattern(uiaEle, UiaTextPattern2Id, out IntPtr textPattern2) == 0 && textPattern2 != IntPtr.Zero)
@@ -1556,7 +1583,9 @@ namespace FluentOsdPro
                     {
                         try
                         {
-                            if ((!isSubtreeChild || hasFocus != 0 || (isMyGoSurface && isActive != 0)) &&
+                            bool rangeReadOnly = !isTerminalHost && IsNativeTextRangeReadOnly(caretRange);
+                            if (!rangeReadOnly &&
+                                (!isSubtreeChild || hasFocus != 0 || (isMyGoSurface && isActive != 0)) &&
                                 TryExtractCaretFromNativeTextRange(caretRange, ref fgRect, out xPx, out yPx, out heightPx))
                             {
                                 strategy = "NativeUia8_TextPattern2";
@@ -1574,8 +1603,6 @@ namespace FluentOsdPro
                     Marshal.Release(textPattern2);
                 }
             }
-
-                bool isTerminalHost = GetWindowClassNameSafe(GetForegroundWindow()).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
 
                 // 2) IUIAutomationTextPattern::GetSelection (UIA_TextPatternId = 10014, slot 5)
                 if (getPattern(uiaEle, UiaTextPatternId, out IntPtr textPattern) == 0 && textPattern != IntPtr.Zero)
@@ -1596,7 +1623,9 @@ namespace FluentOsdPro
                                     {
                                         try
                                         {
-                                            if ((!isSubtreeChild || hasFocus != 0 || isTerminalHost || isMyGoSurface) &&
+                                            bool rangeReadOnly = !isTerminalHost && IsNativeTextRangeReadOnly(selectionRange);
+                                            if (!rangeReadOnly &&
+                                                (!isSubtreeChild || hasFocus != 0 || isTerminalHost || isMyGoSurface) &&
                                                 TryExtractCaretFromNativeTextRange(selectionRange, ref fgRect, out xPx, out yPx, out heightPx))
                                             {
                                                 strategy = "NativeUia8_TextPattern";
@@ -1622,17 +1651,10 @@ namespace FluentOsdPro
                     }
                 }
 
-            // 3) Check ValuePattern (UIA_ValuePatternId = 10002, used by MyGo TextInput/TextArea, Qt, and Avalonia)
-            if (getPattern(uiaEle, UiaValuePatternId, out IntPtr valPattern) == 0 && valPattern != IntPtr.Zero)
-            {
-                hasValuePattern = true;
-                Marshal.Release(valPattern);
-            }
-
-            // 4) Check element's own CurrentBoundingRectangle (slot 43) for Monaco .inputarea / xterm.js .xterm-helper-textarea / MyGo input boxes
-            ComGetCurrentControlTypeDelegate getControlType = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(uiaEle, 21);
+            // 3) Check element's own CurrentBoundingRectangle (slot 43) ONLY for genuinely editable controls
+            //    (Monaco .inputarea / xterm.js .xterm-helper-textarea / editable Edit controls with IsReadOnly == false)
             ComGetCurrentBoundingRectDelegate getBoundingRect = GetVtableDelegate<ComGetCurrentBoundingRectDelegate>(uiaEle, 43);
-            if (getControlType(uiaEle, out int controlTypeId) == 0 &&
+            if (hasControlType &&
                 getBoundingRect(uiaEle, out Win32Rect elemWinRect) == 0)
             {
                 Rect elemRect = new Rect(
@@ -1641,18 +1663,100 @@ namespace FluentOsdPro
                     Math.Max(0, elemWinRect.Right - elemWinRect.Left),
                     Math.Max(0, elemWinRect.Bottom - elemWinRect.Top));
 
-                // For GetFocusedElement (isSubtreeChild == false), or a focused child in the subtree (hasFocus != 0),
-                // or an explicit Edit (50004) / ValuePattern input control inside MyGoSurface:
+                bool isEditableValue = hasValuePattern && !isValueReadOnly;
+                bool isEditControl = controlTypeId == 50004 && !isValueReadOnly;
                 bool canCheckInputBounds =
-                    (!isSubtreeChild && (hasTextPattern || hasValuePattern || controlTypeId == 50004 || controlTypeId == 50030 || (isMyGoSurface && controlTypeId != 50000 && controlTypeId != 50032))) ||
-                    (isSubtreeChild && hasFocus != 0 && (hasTextPattern || hasValuePattern || controlTypeId == 50004 || controlTypeId == 50030 || (isMyGoSurface && controlTypeId != 50000 && controlTypeId != 50032))) ||
-                    (isSubtreeChild && isMyGoSurface && (hasValuePattern || controlTypeId == 50004));
+                    (!isSubtreeChild && (isEditControl || isEditableValue)) ||
+                    (isSubtreeChild && hasFocus != 0 && (isEditControl || isEditableValue)) ||
+                    (isSubtreeChild && isMyGoSurface && (isEditControl || isEditableValue));
 
-                if (canCheckInputBounds &&
+                // Still allow tiny floating IME proxy <textarea> (0..48px) even when controlType is Document (50030)
+                bool isFloatingProxyCandidate =
+                    !isValueReadOnly &&
+                    hasTextPattern &&
+                    elemRect.Width >= 0 && elemRect.Width <= 48 &&
+                    elemRect.Height >= 0 && elemRect.Height <= 64;
+
+                if ((canCheckInputBounds || isFloatingProxyCandidate) &&
                     TryExtractCaretFromElementBounds(elemRect, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
                 {
                     return true;
                 }
+            }
+
+            return false;
+        }
+
+        private static bool IsNonEditableUiaControlType(int controlTypeId)
+        {
+            switch (controlTypeId)
+            {
+                case 50000: // Button
+                case 50001: // Calendar
+                case 50002: // CheckBox
+                case 50005: // Hyperlink
+                case 50006: // Image
+                case 50007: // ListItem
+                case 50008: // List
+                case 50009: // Menu
+                case 50010: // MenuBar
+                case 50011: // MenuItem
+                case 50012: // ProgressBar
+                case 50013: // RadioButton
+                case 50014: // ScrollBar
+                case 50015: // Slider
+                case 50016: // Spinner
+                case 50017: // StatusBar
+                case 50018: // Tab
+                case 50019: // TabItem
+                case 50020: // Text (static text / web paragraph)
+                case 50021: // ToolBar
+                case 50022: // ToolTip
+                case 50023: // Tree
+                case 50024: // TreeItem
+                case 50028: // DataGrid
+                case 50029: // DataItem
+                case 50034: // Header
+                case 50035: // HeaderItem
+                case 50036: // Table
+                case 50037: // TitleBar
+                case 50038: // Separator
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool IsNativeTextRangeReadOnly(IntPtr textRange)
+        {
+            if (textRange == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            IntPtr pVariant = Marshal.AllocHGlobal(24);
+            try
+            {
+                for (int i = 0; i < 24; i++) Marshal.WriteByte(pVariant, i, 0);
+                // IUIAutomationTextRange::GetAttributeValue is vtable slot 9
+                ComTextRangeGetAttributeValueDelegate getAttr = GetVtableDelegate<ComTextRangeGetAttributeValueDelegate>(textRange, 9);
+                if (getAttr(textRange, UiaIsReadOnlyAttributeId, pVariant) == 0)
+                {
+                    short vt = Marshal.ReadInt16(pVariant, 0);
+                    if (vt == 11) // VT_BOOL
+                    {
+                        short boolVal = Marshal.ReadInt16(pVariant, 8);
+                        return boolVal != 0;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                try { VariantClear(pVariant); } catch { }
+                Marshal.FreeHGlobal(pVariant);
             }
 
             return false;
@@ -1879,6 +1983,24 @@ namespace FluentOsdPro
 
             try
             {
+                ControlType ct = element.Current.ControlType;
+                if (ct != null && IsNonEditableUiaControlType(ct.Id))
+                {
+                    return false;
+                }
+
+                bool isTerminalHost = GetWindowClassNameSafe(GetForegroundWindow()).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool hasEditableValuePattern = false;
+                if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object valPatObj) &&
+                    valPatObj is ValuePattern vp)
+                {
+                    if (vp.Current.IsReadOnly && !isTerminalHost)
+                    {
+                        return false;
+                    }
+                    hasEditableValuePattern = !vp.Current.IsReadOnly;
+                }
+
                 bool hasTextPattern = false;
 
                 // A. Managed TextPattern selection / insertion caret with full GetCaretPosEx expansion
@@ -1890,6 +2012,22 @@ namespace FluentOsdPro
                     if (selections != null && selections.Length > 0 && selections[0] != null)
                     {
                         TextPatternRange caretRange = selections[0];
+
+                        // Reject read-only web text / paragraphs in Chrome & Edge
+                        if (!isTerminalHost)
+                        {
+                            try
+                            {
+                                object roAttr = caretRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
+                                if (roAttr is bool isRo && isRo)
+                                {
+                                    return false;
+                                }
+                            }
+                            catch
+                            {
+                            }
+                        }
 
                         // 1) Direct caret / selection bounding rectangle
                         Rect[] rects = caretRange.GetBoundingRectangles();
@@ -1975,20 +2113,18 @@ namespace FluentOsdPro
                 }
 
                 // B. Element BoundingRectangle:
-                //    - Handles Kero / VS Code Monaco (.inputarea) and xterm.js (.xterm-helper-textarea) floating 0..1px IME <textarea>
-                //    - Handles standard single-line / multi-line input box container fallback (InputSourcePro CursorRectInfo.container)
-                ControlType ct = element.Current.ControlType;
-                bool isEditableInput = hasTextPattern ||
-                                       ct == ControlType.Edit ||
-                                       ct == ControlType.Document ||
-                                       element.TryGetCurrentPattern(ValuePattern.Pattern, out _);
-                if (isEditableInput)
+                //    Only accept genuinely editable inputs (Edit or non-readonly ValuePattern),
+                //    plus tiny floating IME proxy <textarea> (<= 48x64px)
+                Rect elemRect = element.Current.BoundingRectangle;
+                bool isEditableInput = ct == ControlType.Edit || hasEditableValuePattern;
+                bool isFloatingProxy = hasTextPattern &&
+                                       !elemRect.IsEmpty &&
+                                       elemRect.Width >= 0 && elemRect.Width <= 48 &&
+                                       elemRect.Height >= 0 && elemRect.Height <= 64;
+                if ((isEditableInput || isFloatingProxy) &&
+                    TryExtractCaretFromElementBounds(elemRect, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
                 {
-                    Rect elemRect = element.Current.BoundingRectangle;
-                    if (TryExtractCaretFromElementBounds(elemRect, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
             catch

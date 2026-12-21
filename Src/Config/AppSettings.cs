@@ -53,6 +53,7 @@ namespace FluentOsdPro
 
         public bool GuardEnabled { get; set; } = true;
         public bool ImeFlyoutEnabled { get; set; } = true;
+        public bool FocusCaretBadgeEnabled { get; set; } = true;
         public bool CapsLockFlyoutEnabled { get; set; } = true;
         public bool WallpaperColorSyncEnabled { get; set; } = true;
         public int OsdTransparency { get; set; } = 30;
@@ -127,6 +128,7 @@ namespace FluentOsdPro
 
                 settings.GuardEnabled = ReadBool(json, "GuardEnabled", true);
                 settings.ImeFlyoutEnabled = ReadBool(json, "ImeFlyoutEnabled", true);
+                settings.FocusCaretBadgeEnabled = ReadBool(json, "FocusCaretBadgeEnabled", true);
                 settings.CapsLockFlyoutEnabled = ReadBool(json, "CapsLockFlyoutEnabled", true);
                 settings.WallpaperColorSyncEnabled = ReadBool(json, "WallpaperColorSyncEnabled", true);
 
@@ -243,6 +245,7 @@ namespace FluentOsdPro
                     sb.AppendLine("{");
                     sb.AppendLine("  \"GuardEnabled\": " + (GuardEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"ImeFlyoutEnabled\": " + (ImeFlyoutEnabled ? "true" : "false") + ",");
+                    sb.AppendLine("  \"FocusCaretBadgeEnabled\": " + (FocusCaretBadgeEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"CapsLockFlyoutEnabled\": " + (CapsLockFlyoutEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"WallpaperColorSyncEnabled\": " + (WallpaperColorSyncEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"OsdTransparency\": " + OsdTransparency.ToString() + ",");

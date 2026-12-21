@@ -99,6 +99,24 @@ namespace FluentOsdPro
         [DllImport("dwmapi.dll")]
         private static extern int DwmFlush();
 
+        private const int DwmwaCloak = 13;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        private static void SetDwmCloaked(IntPtr hwnd, bool cloak)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int val = cloak ? 1 : 0;
+                DwmSetWindowAttribute(hwnd, DwmwaCloak, ref val, sizeof(int));
+            }
+            catch
+            {
+            }
+        }
+
         private static void ClearWindowClassBackgroundBrush(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return;
@@ -153,8 +171,11 @@ namespace FluentOsdPro
         private double _motionDurationMs;
         private double _motionFromTopDip;
         private double _motionToTopDip;
-        private double _motionFromOpacity;
-        private double _motionToOpacity;
+        private bool _pendingFirstFrameReveal;
+        private int _revealSeq;
+        private long _revealRequestedAtTick;
+        private bool _pendingRevealAnimate;
+        private EventHandler _revealRenderHandler;
 
         private double _currentWidthDip = MinWindowWidthDip;
         private double _currentHeightDip = VolumeBarWindowHeightDip;
@@ -344,6 +365,7 @@ namespace FluentOsdPro
         }
 
         public bool IsCurrentlyVisible =>
+            _pendingFirstFrameReveal ||
             _motionPhase == WindowMotionPhase.Entering ||
             _motionPhase == WindowMotionPhase.Visible ||
             _motionPhase == WindowMotionPhase.Exiting;
@@ -378,6 +400,36 @@ namespace FluentOsdPro
             ApplyTheme(force: true);
         }
 
+        protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+
+            _dpiX = newDpi.DpiScaleX > 0 ? newDpi.DpiScaleX : 1.0;
+            _dpiY = newDpi.DpiScaleY > 0 ? newDpi.DpiScaleY : 1.0;
+            Width = _currentWidthDip;
+            Height = _currentHeightDip;
+            UpdateLayout();
+            UpdateSliderGeometry();
+
+            if (_hwnd != IntPtr.Zero && IsWindowVisible(_hwnd))
+            {
+                int wPx = Math.Max(1, (int)Math.Round(_currentWidthDip * _dpiX));
+                int hPx = Math.Max(1, (int)Math.Round(_currentHeightDip * _dpiY));
+                SetWindowPos(
+                    _hwnd,
+                    HwndTopMost,
+                    0,
+                    0,
+                    wPx,
+                    hPx,
+                    0x0002 /* SWP_NOMOVE */ | SwpNoActivate | SwpNoOwnerZOrder);
+            }
+
+            Program.LogInfo("[VolumeOSD] OnDpiChanged clamped size to " + _currentWidthDip + "x" + _currentHeightDip +
+                            " DIP (" + oldDpi.DpiScaleX.ToString("0.00", CultureInfo.InvariantCulture) + "->" +
+                            _dpiX.ToString("0.00", CultureInfo.InvariantCulture) + ")");
+        }
+
         private IntPtr WindowMessageHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
             if (msg == WmMouseActivate)
@@ -392,11 +444,10 @@ namespace FluentOsdPro
                 return new IntPtr(1);
             }
             if (msg == WmDisplayChange ||
-                msg == WmDpiChanged ||
                 msg == WmPowerBroadcast ||
                 msg == WmDwmCompositionChanged)
             {
-                // Screen rotation / resolution / DPI / DWM / power transitions invalidate DWM's CAcrylicSheet
+                // Screen rotation / resolution / DWM / power transitions invalidate DWM's CAcrylicSheet
                 // asynchronously over ~100..450ms. Mark dirty immediately AND run multi-stage delayed re-assertions
                 // so neither active volume adjustments nor post-rotation popups ever turn transparent or stay mispositioned.
                 _lastAppliedDark = null;
@@ -409,6 +460,19 @@ namespace FluentOsdPro
                 _needsForceRestyle = true;
                 TaskbarMicaSync.NotifySettingChange();
                 ScheduleDisplayRecovery();
+            }
+            else if (msg == WmDpiChanged)
+            {
+                _lastAppliedDark = null;
+                _lastAppliedAcrylic = null;
+                if (_pendingFirstFrameReveal || IsCurrentlyVisible)
+                {
+                    Program.LogInfo("[VolumeOSD] WM_DPICHANGED native DPI sync (wParam=0x" + wParam.ToInt64().ToString("X", CultureInfo.InvariantCulture) + ", cloaked=" + _pendingFirstFrameReveal + ", visible=" + IsCurrentlyVisible + ")");
+                }
+                else
+                {
+                    _needsForceRestyle = true;
+                }
             }
             else if (msg == WmSettingChange ||
                      msg == WmThemeChanged ||
@@ -523,7 +587,7 @@ namespace FluentOsdPro
             }
             else if (_motionPhase == WindowMotionPhase.Visible)
             {
-                ApplyWindowBounds(_currentLeftDip, _finalTopDip, _currentWidthDip, _currentHeightDip, _cardBorder.Opacity, ensureShown: false);
+                ApplyWindowBounds(_currentLeftDip, _finalTopDip, _currentWidthDip, _currentHeightDip, ensureShown: false);
             }
 
             Program.NotifyVolumeOsdVisibilityChanged();
@@ -539,6 +603,7 @@ namespace FluentOsdPro
 
             _hideTimer.Stop();
             _displayRecoveryTimer.Stop();
+            CancelPendingFirstFrameReveal();
             StopMotionLoop();
             StopResizeRendering();
             base.OnClosing(e);
@@ -555,7 +620,7 @@ namespace FluentOsdPro
             {
                 Left = -32000;
                 Top = -32000;
-                _cardBorder.Opacity = 0.0;
+                _cardBorder.Opacity = 1.0;
                 Show();
                 UpdateLayout();
                 if (_hwnd != IntPtr.Zero)
@@ -646,6 +711,10 @@ namespace FluentOsdPro
                 OsdPosition.SameAsVolume,
                 null);
 
+            bool dpiChangedWhileVisible = IsCurrentlyVisible &&
+                                          (Math.Abs(_dpiX - placement.DpiScaleX) > 0.01 ||
+                                           Math.Abs(_dpiY - placement.DpiScaleY) > 0.01);
+
             _dpiX = placement.DpiScaleX;
             _dpiY = placement.DpiScaleY;
             _finalTopDip = placement.FinalTop;
@@ -653,36 +722,33 @@ namespace FluentOsdPro
 
             bool animate = AppSettings.Current.OsdAnimationEnabled;
             _hideTimer.Stop();
+            _cardBorder.Opacity = 1.0;
 
-            if (!IsCurrentlyVisible)
+            if (_pendingFirstFrameReveal)
             {
+                // Coalesce rapid volume key presses while the off-screen first frame is committing
+                StopResizeRendering();
+                _currentWidthDip = desiredWidthDip;
+                _currentHeightDip = desiredHeightDip;
+                _currentLeftDip = placement.Left;
+                _pendingRevealAnimate = animate;
+                Width = desiredWidthDip;
+                Height = desiredHeightDip;
+                UpdateLayout();
+                UpdateSliderGeometry();
+            }
+            else if (!IsCurrentlyVisible || dpiChangedWhileVisible)
+            {
+                StopMotionLoop();
                 StopResizeRendering();
                 _currentWidthDip = desiredWidthDip;
                 _currentHeightDip = desiredHeightDip;
                 _currentLeftDip = placement.Left;
                 Width = desiredWidthDip;
                 Height = desiredHeightDip;
-                _cardBorder.Opacity = animate ? 0.0 : 1.0;
                 UpdateLayout();
                 UpdateSliderGeometry();
-
-                if (!animate)
-                {
-                    StopMotionLoop();
-                    ApplyWindowBounds(_currentLeftDip, _finalTopDip, _currentWidthDip, _currentHeightDip, 1.0, ensureShown: true);
-                    _motionPhase = WindowMotionPhase.Visible;
-                }
-                else
-                {
-                    StartWindowMotion(
-                        WindowMotionPhase.Entering,
-                        _startTopDip,
-                        _finalTopDip,
-                        0.0,
-                        1.0,
-                        EnterDurationMs,
-                        ensureShown: true);
-                }
+                BeginOffscreenFirstFrameReveal(animate);
             }
             else if (_motionPhase == WindowMotionPhase.Exiting)
             {
@@ -699,8 +765,6 @@ namespace FluentOsdPro
                     WindowMotionPhase.Entering,
                     _currentTopDip,
                     _finalTopDip,
-                    Math.Max(0.05, _cardBorder.Opacity),
-                    1.0,
                     EnterDurationMs,
                     ensureShown: true);
             }
@@ -729,7 +793,7 @@ namespace FluentOsdPro
                     _currentWidthDip = desiredWidthDip;
                     _currentLeftDip = placement.Left;
                     Width = desiredWidthDip;
-                    ApplyWindowBounds(_currentLeftDip, _currentTopDip, _currentWidthDip, _currentHeightDip, _cardBorder.Opacity, ensureShown: false);
+                    ApplyWindowBounds(_currentLeftDip, _currentTopDip, _currentWidthDip, _currentHeightDip, ensureShown: false);
                 }
             }
 
@@ -851,7 +915,7 @@ namespace FluentOsdPro
                 _currentLeftDip = Math.Round(_sizeAnimCenterX - (_sizeAnimTargetW / 2.0));
                 Width = _currentWidthDip;
                 UpdateSliderGeometry();
-                ApplyWindowBounds(_currentLeftDip, _currentTopDip, _currentWidthDip, _currentHeightDip, _cardBorder.Opacity, ensureShown: false);
+                ApplyWindowBounds(_currentLeftDip, _currentTopDip, _currentWidthDip, _currentHeightDip, ensureShown: false);
                 return;
             }
 
@@ -864,7 +928,7 @@ namespace FluentOsdPro
             _currentLeftDip = curLeft;
             Width = curW;
             UpdateSliderGeometry();
-            ApplyWindowBounds(_currentLeftDip, _currentTopDip, _currentWidthDip, _currentHeightDip, _cardBorder.Opacity, ensureShown: false);
+            ApplyWindowBounds(_currentLeftDip, _currentTopDip, _currentWidthDip, _currentHeightDip, ensureShown: false);
         }
 
         private void OnHideTimerTick(object sender, EventArgs e)
@@ -881,30 +945,132 @@ namespace FluentOsdPro
                 WindowMotionPhase.Exiting,
                 _currentTopDip,
                 _startTopDip,
-                _cardBorder.Opacity,
-                0.0,
                 ExitDurationMs,
                 ensureShown: false);
+        }
+
+        private void BeginOffscreenFirstFrameReveal(bool animate)
+        {
+            CancelPendingFirstFrameReveal();
+            _pendingFirstFrameReveal = true;
+            _pendingRevealAnimate = animate;
+            int seq = ++_revealSeq;
+            _revealRequestedAtTick = StopwatchTickMs();
+
+            if (_hwnd != IntPtr.Zero)
+            {
+                // Native DWMWA_CLOAK pattern: place directly at target monitor coordinates while cloaked so
+                // Per-Monitor DPI (WM_DPICHANGED) settles BEFORE WPF renders its first visible frame.
+                double revealTopDip = animate ? _startTopDip : _finalTopDip;
+                int xPx = (int)Math.Round(_currentLeftDip * _dpiX);
+                int yPx = (int)Math.Round(revealTopDip * _dpiY);
+                int wPx = Math.Max(1, (int)Math.Round(_currentWidthDip * _dpiX));
+                int hPx = Math.Max(1, (int)Math.Round(_currentHeightDip * _dpiY));
+
+                SetDwmCloaked(_hwnd, true);
+                if (!IsWindowVisible(_hwnd))
+                {
+                    ShowWindow(_hwnd, SwShowNoActivate);
+                }
+                SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
+                Width = _currentWidthDip;
+                Height = _currentHeightDip;
+                SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
+                ApplyTheme(force: true, forceResetAccent: true);
+                InvalidateVisual();
+                UpdateLayout();
+            }
+
+            int framesSeen = 0;
+            _revealRenderHandler = (s, e) =>
+            {
+                framesSeen++;
+                if (framesSeen < 2)
+                {
+                    return;
+                }
+                CommitFirstFrameReveal(seq);
+            };
+            CompositionTarget.Rendering += _revealRenderHandler;
+
+            DispatcherTimer fallback = new DispatcherTimer(DispatcherPriority.Render)
+            {
+                Interval = TimeSpan.FromMilliseconds(32)
+            };
+            fallback.Tick += (s, e) =>
+            {
+                fallback.Stop();
+                CommitFirstFrameReveal(seq);
+            };
+            fallback.Start();
+        }
+
+        private void CommitFirstFrameReveal(int seq)
+        {
+            if (!_pendingFirstFrameReveal || seq != _revealSeq)
+            {
+                return;
+            }
+
+            CancelPendingFirstFrameReveal();
+            long elapsedMs = Math.Max(0, StopwatchTickMs() - _revealRequestedAtTick);
+            Program.LogInfo("[VolumeOSD] FirstFrameReveal ready in " + elapsedMs + "ms (vol=" + _currentVolumePercent + "%, w=" + Math.Round(_currentWidthDip) + ", dpi=" + _dpiX.ToString("0.00", CultureInfo.InvariantCulture) + ")");
+
+            Width = _currentWidthDip;
+            Height = _currentHeightDip;
+            UpdateLayout();
+            UpdateSliderGeometry();
+            try
+            {
+                DwmFlush();
+            }
+            catch
+            {
+            }
+
+            if (!_pendingRevealAnimate)
+            {
+                StopMotionLoop();
+                _motionPhase = WindowMotionPhase.Visible;
+                ApplyWindowBounds(_currentLeftDip, _finalTopDip, _currentWidthDip, _currentHeightDip, ensureShown: false);
+                SetDwmCloaked(_hwnd, false);
+            }
+            else
+            {
+                StartWindowMotion(
+                    WindowMotionPhase.Entering,
+                    _startTopDip,
+                    _finalTopDip,
+                    EnterDurationMs,
+                    ensureShown: false);
+                SetDwmCloaked(_hwnd, false);
+            }
+        }
+
+        private void CancelPendingFirstFrameReveal()
+        {
+            _pendingFirstFrameReveal = false;
+            if (_revealRenderHandler != null)
+            {
+                CompositionTarget.Rendering -= _revealRenderHandler;
+                _revealRenderHandler = null;
+            }
         }
 
         private void StartWindowMotion(
             WindowMotionPhase phase,
             double fromTopDip,
             double toTopDip,
-            double fromOpacity,
-            double toOpacity,
             double durationMs,
             bool ensureShown)
         {
             _motionPhase = phase;
             _motionFromTopDip = fromTopDip;
             _motionToTopDip = toTopDip;
-            _motionFromOpacity = fromOpacity;
-            _motionToOpacity = toOpacity;
             _motionDurationMs = Math.Max(1.0, durationMs);
             _motionStartedAtTick = StopwatchTickMs();
 
-            ApplyWindowBounds(_currentLeftDip, fromTopDip, _currentWidthDip, _currentHeightDip, fromOpacity, ensureShown);
+            ApplyWindowBounds(_currentLeftDip, fromTopDip, _currentWidthDip, _currentHeightDip, ensureShown);
             StartMotionLoop();
         }
 
@@ -923,8 +1089,7 @@ namespace FluentOsdPro
                 : EvaluateCubicBezier(progress, 1.0, 0.0, 1.0, 1.0);
 
             double nextTop = _motionFromTopDip + ((_motionToTopDip - _motionFromTopDip) * eased);
-            double nextOpacity = _motionFromOpacity + ((_motionToOpacity - _motionFromOpacity) * eased);
-            ApplyWindowBounds(_currentLeftDip, nextTop, _currentWidthDip, _currentHeightDip, nextOpacity, ensureShown: false);
+            ApplyWindowBounds(_currentLeftDip, nextTop, _currentWidthDip, _currentHeightDip, ensureShown: false);
 
             if (progress < 1.0)
             {
@@ -934,7 +1099,7 @@ namespace FluentOsdPro
             if (_motionPhase == WindowMotionPhase.Entering)
             {
                 _motionPhase = WindowMotionPhase.Visible;
-                ApplyWindowBounds(_currentLeftDip, _motionToTopDip, _currentWidthDip, _currentHeightDip, 1.0, ensureShown: false);
+                ApplyWindowBounds(_currentLeftDip, _motionToTopDip, _currentWidthDip, _currentHeightDip, ensureShown: false);
                 StopMotionLoop();
                 return;
             }
@@ -944,22 +1109,24 @@ namespace FluentOsdPro
 
         private void CompleteHide()
         {
+            CancelPendingFirstFrameReveal();
             StopMotionLoop();
             StopResizeRendering();
             _motionPhase = WindowMotionPhase.Hidden;
-            _cardBorder.Opacity = 0.0;
+            _cardBorder.Opacity = 1.0;
             if (_hwnd != IntPtr.Zero)
             {
+                SetDwmCloaked(_hwnd, false);
                 ShowWindow(_hwnd, SwHide);
             }
             Program.NotifyVolumeOsdVisibilityChanged();
         }
 
-        private void ApplyWindowBounds(double leftDip, double topDip, double widthDip, double heightDip, double opacity, bool ensureShown)
+        private void ApplyWindowBounds(double leftDip, double topDip, double widthDip, double heightDip, bool ensureShown)
         {
             _currentLeftDip = leftDip;
             _currentTopDip = topDip;
-            _cardBorder.Opacity = Math.Max(0.0, Math.Min(1.0, opacity));
+            _cardBorder.Opacity = 1.0;
 
             if (_hwnd == IntPtr.Zero)
             {
@@ -976,17 +1143,9 @@ namespace FluentOsdPro
                 bool wasHwndVisible = IsWindowVisible(_hwnd);
                 if (!wasHwndVisible)
                 {
-                    // Wake the HWND at (-32000, -32000) first so any post-sleep / post-lid-close
-                    // DWM DirectComposition + Acrylic surface reallocation happens completely offscreen!
-                    SetWindowPos(
-                        _hwnd,
-                        HwndTopMost,
-                        -32000,
-                        -32000,
-                        wPx,
-                        hPx,
-                        SwpNoActivate | SwpNoOwnerZOrder | SwpNoSendChanging);
+                    SetDwmCloaked(_hwnd, true);
                     ShowWindow(_hwnd, SwShowNoActivate);
+                    SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
                     ApplyTheme(force: true, forceResetAccent: true);
                     InvalidateVisual();
                     UpdateLayout();
@@ -997,20 +1156,13 @@ namespace FluentOsdPro
                     catch
                     {
                     }
+                    SetDwmCloaked(_hwnd, false);
                 }
                 else
                 {
                     UpdateLayout();
+                    SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
                 }
-
-                SetWindowPos(
-                    _hwnd,
-                    HwndTopMost,
-                    xPx,
-                    yPx,
-                    wPx,
-                    hPx,
-                    SwpNoActivate | SwpNoOwnerZOrder);
             }
             else
             {

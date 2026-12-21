@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -56,6 +57,7 @@ namespace FluentOsdPro
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
 
+        private const uint VK_LBUTTON = 0x01;
         private const uint VK_CONTROL = 0x11;
         private const uint VK_CAPITAL = 0x14;
         private const uint VK_LEFT = 0x25;
@@ -74,9 +76,12 @@ namespace FluentOsdPro
 
         private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
         private const uint EVENT_OBJECT_SHOW = 0x8002;
+        private const uint EVENT_OBJECT_FOCUS = 0x8005;
+        private const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
         private const uint EVENT_OBJECT_CLOAKED = 0x8017;
         private const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
         private const int OBJID_WINDOW = 0;
+        private const int OBJID_CARET = -8;
         private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
         private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
         private const uint WS_POPUP = 0x80000000u;
@@ -237,6 +242,8 @@ namespace FluentOsdPro
         private static IntPtr _winEventHookFg = IntPtr.Zero;
         private static IntPtr _winEventHookCloak = IntPtr.Zero;
         private static IntPtr _winEventHookShow = IntPtr.Zero;
+        private static IntPtr _winEventHookFocus = IntPtr.Zero;
+        private static IntPtr _winEventHookNameChange = IntPtr.Zero;
         private static long _lastNativeFlyoutSuppressArmTick = -10000L;
         private static IntPtr _focusParkingHwnd = IntPtr.Zero;
         private static IntPtr _lastForegroundHwnd = IntPtr.Zero;
@@ -255,6 +262,18 @@ namespace FluentOsdPro
         private static DispatcherTimer _desktopSwitchEndTimer;
         private static DispatcherTimer _desktopSwitchSafetyTimer;
         private static DispatcherTimer _virtualDesktopWatchdogTimer;
+        private static DispatcherTimer _focusCaretBadgeTimer;
+
+        private static long _lastTypingKeystrokeTick = -10000L;
+        private static IntPtr _lastFocusBadgeFg = IntPtr.Zero;
+        private static string _lastFocusBadgeTitle = string.Empty;
+        private static bool _wasInEditableInput;
+        private static int _lastFocusBadgeCaretX;
+        private static int _lastFocusBadgeCaretY;
+        private static long _lastFocusBadgeShownTick = -10000L;
+        private static int _focusBadgeMouseWaitRetries;
+        private static string _pendingFocusBadgeTrigger = string.Empty;
+        private static int _focusBadgeProbeSeq;
 
         private static Forms.NotifyIcon _trayIcon;
         private static Drawing.Icon _appTrayIcon;
@@ -861,6 +880,8 @@ namespace FluentOsdPro
                     }
                 };
                 _imeMonitor.Start();
+                ImeHookCaretBridge.Initialize();
+                ImeHookCaretBridge.SyncForForegroundWindow(GetForegroundWindow());
                 OsdPlacementService.WarmUpAllVisibleWindows();
 
                 LogInfo("Dual OSD (VolumeOsdWindow + StatusOsdWindow) and InputMethodMonitor initialized.");
@@ -1119,6 +1140,228 @@ namespace FluentOsdPro
                 }
             };
             _virtualDesktopWatchdogTimer.Start();
+
+            _focusCaretBadgeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+            _focusCaretBadgeTimer.Tick += OnFocusCaretBadgeTimerTick;
+        }
+
+        private static string GetWindowTitleSafe(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return string.Empty;
+            try
+            {
+                StringBuilder sb = new StringBuilder(256);
+                int len = GetWindowText(hwnd, sb, sb.Capacity);
+                return len > 0 ? sb.ToString() : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static void ScheduleFocusCaretBadgeProbe(string trigger)
+        {
+            if (_focusCaretBadgeTimer == null ||
+                !AppSettings.Current.ImeFlyoutEnabled ||
+                !AppSettings.Current.FocusCaretBadgeEnabled ||
+                AppSettings.Current.StatusOsdPosition != OsdPosition.FollowCursor ||
+                IsInTransientFocusSession)
+            {
+                return;
+            }
+
+            if (_statusOsdWindow != null && _statusOsdWindow.IsActiveOsdVisible)
+            {
+                return;
+            }
+
+            IntPtr fg = GetForegroundWindow();
+            if (!IsValidExternalWindow(fg) || IsWindowTargetProcess(fg))
+            {
+                return;
+            }
+
+            bool isForegroundSwitch = string.Equals(trigger, "WinEvent_ForegroundChanged", StringComparison.Ordinal);
+            bool isTitleChange = string.Equals(trigger, "EVENT_OBJECT_NAMECHANGE_TITLE", StringComparison.Ordinal);
+
+            long now = MonotonicTickMs();
+            if (!isForegroundSwitch && !isTitleChange &&
+                fg == _lastFocusBadgeFg && _wasInEditableInput &&
+                (now - _lastTypingKeystrokeTick) < 900)
+            {
+                return;
+            }
+
+            // macOS-style click-settle delay: give foreground switches 200ms (and wait for LMB release)
+            // so editors land the caret on the clicked line before we read its coordinates.
+            int delayMs = isForegroundSwitch ? 200 : (isTitleChange ? 150 : 120);
+            _pendingFocusBadgeTrigger = trigger;
+            _focusBadgeMouseWaitRetries = 0;
+            _focusCaretBadgeTimer.Stop();
+            _focusCaretBadgeTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+            _focusCaretBadgeTimer.Start();
+        }
+
+        public static void RecordActiveOsdAnchor(IntPtr fg, ExactCaretAnchor anchor)
+        {
+            if (fg == IntPtr.Zero)
+            {
+                return;
+            }
+
+            _lastFocusBadgeFg = fg;
+            _lastFocusBadgeTitle = GetWindowTitleSafe(fg);
+            _wasInEditableInput = true;
+            _lastFocusBadgeCaretX = anchor.XPx;
+            _lastFocusBadgeCaretY = anchor.YPx;
+            _lastFocusBadgeShownTick = MonotonicTickMs();
+        }
+
+        private static void OnFocusCaretBadgeTimerTick(object sender, EventArgs e)
+        {
+            _focusCaretBadgeTimer?.Stop();
+
+            if (!AppSettings.Current.ImeFlyoutEnabled ||
+                !AppSettings.Current.FocusCaretBadgeEnabled ||
+                AppSettings.Current.StatusOsdPosition != OsdPosition.FollowCursor ||
+                IsInTransientFocusSession)
+            {
+                return;
+            }
+
+            if (_statusOsdWindow == null || _statusOsdWindow.IsActiveOsdVisible)
+            {
+                return;
+            }
+
+            // Zero-hook mouse release wait (GetAsyncKeyState(VK_LBUTTON)): if the user is still holding the left
+            // mouse button mid-click into an editor, defer 70ms so the caret lands on the target line first.
+            if (IsKeyPhysicallyDown(VK_LBUTTON) && _focusBadgeMouseWaitRetries < 4)
+            {
+                _focusBadgeMouseWaitRetries++;
+                _focusCaretBadgeTimer.Interval = TimeSpan.FromMilliseconds(70);
+                _focusCaretBadgeTimer.Start();
+                return;
+            }
+
+            IntPtr fg = GetForegroundWindow();
+            if (!IsValidExternalWindow(fg) || IsWindowTargetProcess(fg))
+            {
+                return;
+            }
+
+            string trigger = _pendingFocusBadgeTrigger;
+            string currentTitle = GetWindowTitleSafe(fg);
+            bool windowChanged = fg != _lastFocusBadgeFg;
+            bool titleChanged = !windowChanged &&
+                                !string.IsNullOrEmpty(currentTitle) &&
+                                !string.Equals(currentTitle, _lastFocusBadgeTitle, StringComparison.Ordinal);
+
+            long nowBeforeProbe = MonotonicTickMs();
+            if (!windowChanged && !titleChanged && _wasInEditableInput && (nowBeforeProbe - _lastTypingKeystrokeTick) < 900)
+            {
+                return;
+            }
+
+            int seq = Interlocked.Increment(ref _focusBadgeProbeSeq);
+            Task.Run(() =>
+            {
+                try
+                {
+                    bool found = OsdPlacementService.TryComputeExactTextCaretForFocusBadge(fg, out ExactCaretAnchor anchor);
+                    if (seq != Volatile.Read(ref _focusBadgeProbeSeq))
+                    {
+                        return;
+                    }
+
+                    _uiDispatcher?.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+                    {
+                        if (seq != Volatile.Read(ref _focusBadgeProbeSeq) ||
+                            !AppSettings.Current.ImeFlyoutEnabled ||
+                            !AppSettings.Current.FocusCaretBadgeEnabled ||
+                            AppSettings.Current.StatusOsdPosition != OsdPosition.FollowCursor ||
+                            IsInTransientFocusSession ||
+                            _statusOsdWindow == null ||
+                            _statusOsdWindow.IsActiveOsdVisible)
+                        {
+                            return;
+                        }
+
+                        IntPtr currentFg = GetForegroundWindow();
+                        if (currentFg != fg || !IsValidExternalWindow(currentFg) || IsWindowTargetProcess(currentFg))
+                        {
+                            return;
+                        }
+
+                        if (!found)
+                        {
+                            // Deterministic Leave-Input state transition:
+                            // When focus moves onto a non-editable control (e.g. Feishu chat list, browser link, tab bar),
+                            // reset _wasInEditableInput so re-entering the next chat box at the exact same pixel triggers cleanly!
+                            if (_wasInEditableInput)
+                            {
+                                _wasInEditableInput = false;
+                                LogInfo("[FocusBadge] Left editable input -> state reset (HWND=" + fg + ", trigger=" + trigger + ")");
+                            }
+                            return;
+                        }
+
+                        long now = MonotonicTickMs();
+                        string liveTitle = GetWindowTitleSafe(fg);
+                        bool isNewWindow = fg != _lastFocusBadgeFg;
+                        bool isNewTabOrFile = !isNewWindow &&
+                                              !string.IsNullOrEmpty(liveTitle) &&
+                                              !string.Equals(liveTitle, _lastFocusBadgeTitle, StringComparison.Ordinal);
+                        bool isReEnteringInput = !_wasInEditableInput;
+
+                        // Deterministic 3-rule context gate (zero 3.5s random cooldowns!):
+                        // Show ONLY on: (1) App switch, (2) Tab/File title switch, (3) Left-input -> Re-entered input,
+                        // or (4) Explicit focus change to a genuinely different input control (> 48px away).
+                        int dx = Math.Abs(anchor.XPx - _lastFocusBadgeCaretX);
+                        int dy = Math.Abs(anchor.YPx - _lastFocusBadgeCaretY);
+                        bool isDifferentInputBox = string.Equals(trigger, "EVENT_OBJECT_FOCUS", StringComparison.Ordinal) &&
+                                                   (dx >= 48 || dy >= 48);
+
+                        if (!isNewWindow && !isNewTabOrFile && !isReEnteringInput && !isDifferentInputBox)
+                        {
+                            LogInfo("[FocusBadge] Skipped same-context (HWND=" + fg + ", pos=" + anchor.XPx + "," + anchor.YPx + ", via=" + anchor.Strategy + ", trigger=" + trigger + ")");
+                            return;
+                        }
+
+                        if (!isNewWindow && !isNewTabOrFile && (now - _lastTypingKeystrokeTick) < 350)
+                        {
+                            return;
+                        }
+
+                        InputMethodSnapshot snapshot = _imeMonitor?.CaptureCurrentSnapshot();
+                        if (snapshot == null || !snapshot.Known)
+                        {
+                            return;
+                        }
+
+                        bool capsOn = IsCapsLockToggledOn() && !IsForegroundJapaneseKeyboardLayout();
+                        _lastFocusBadgeFg = fg;
+                        _lastFocusBadgeTitle = liveTitle;
+                        _wasInEditableInput = true;
+                        _lastFocusBadgeCaretX = anchor.XPx;
+                        _lastFocusBadgeCaretY = anchor.YPx;
+                        _lastFocusBadgeShownTick = now;
+
+                        string reasonTag = isNewWindow ? "AppSwitch"
+                            : (isNewTabOrFile ? "TabSwitch"
+                            : (isReEnteringInput ? "ReEnterInput" : "NewInputBox"));
+
+                        _statusOsdWindow.ShowFocusCaretBadge(snapshot, capsOn, anchor);
+                        LogInfo("[FocusBadge] Shown (" + snapshot.LanguageFamily + "/" + snapshot.ConversionMode +
+                                ", Caps=" + capsOn + ") at (" + anchor.XPx + "," + anchor.YPx + ") via " + anchor.Strategy +
+                                " [" + reasonTag + "/" + trigger + "]");
+                    }));
+                }
+                catch
+                {
+                }
+            });
         }
 
         private static void ScheduleDelayedRehooks()
@@ -1492,6 +1735,24 @@ namespace FluentOsdPro
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+            _winEventHookFocus = SetWinEventHook(
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_FOCUS,
+                IntPtr.Zero,
+                _winEventProc,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+            _winEventHookNameChange = SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE,
+                EVENT_OBJECT_NAMECHANGE,
+                IntPtr.Zero,
+                _winEventProc,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
             SuppressNativeVolumeFlyout("StartupInit");
         }
 
@@ -1651,8 +1912,28 @@ namespace FluentOsdPro
         {
             if (eventType == EVENT_OBJECT_SHOW)
             {
+                if (idObject == OBJID_CARET)
+                {
+                    ScheduleFocusCaretBadgeProbe("EVENT_OBJECT_SHOW_CARET");
+                    return;
+                }
                 if (idObject != OBJID_WINDOW || hwnd == IntPtr.Zero) return;
                 TrySuppressNativeFlyoutOnWinEvent(hwnd, "EVENT_OBJECT_SHOW");
+                return;
+            }
+
+            if (eventType == EVENT_OBJECT_NAMECHANGE)
+            {
+                // Ultra-cheap filter: only react when the active top-level foreground window's title changes
+                // (e.g. switching editor tabs in IDEA/VS Code or browser tabs in Chrome/Edge)
+                if (idObject != OBJID_WINDOW || hwnd == IntPtr.Zero || hwnd != GetForegroundWindow()) return;
+                ScheduleFocusCaretBadgeProbe("EVENT_OBJECT_NAMECHANGE_TITLE");
+                return;
+            }
+
+            if (eventType == EVENT_OBJECT_FOCUS)
+            {
+                ScheduleFocusCaretBadgeProbe("EVENT_OBJECT_FOCUS");
                 return;
             }
 
@@ -1731,6 +2012,7 @@ namespace FluentOsdPro
 
             _imeMonitor?.NotifyForegroundChanged(effectiveHwnd);
             EvaluateForegroundState(effectiveHwnd, "WinEvent_ForegroundChanged");
+            ScheduleFocusCaretBadgeProbe("WinEvent_ForegroundChanged");
         }
 
         private static bool ShouldKeyboardHookBeActive()
@@ -1759,6 +2041,7 @@ namespace FluentOsdPro
             if (hwnd != IntPtr.Zero)
             {
                 EnsureTaskbarHoverWakeupForWindow(hwnd, reason);
+                ImeHookCaretBridge.SyncForForegroundWindow(hwnd);
                 OsdPlacementService.WarmUpForegroundWindow(hwnd);
             }
 
@@ -1881,6 +2164,21 @@ namespace FluentOsdPro
         private static bool IsCapsLockToggledOn()
         {
             return (GetKeyState((int)VK_CAPITAL) & 0x0001) != 0;
+        }
+
+        private static bool IsNonTypingModifierOrMediaKey(uint vkCode)
+        {
+            return vkCode == VK_CONTROL ||
+                   vkCode == VK_LCONTROL ||
+                   vkCode == VK_RCONTROL ||
+                   vkCode == VK_LWIN ||
+                   vkCode == VK_RWIN ||
+                   vkCode == 0x12 || // VK_MENU (Alt)
+                   vkCode == 0xA4 || // VK_LMENU
+                   vkCode == 0xA5 || // VK_RMENU
+                   vkCode == VK_VOLUME_MUTE ||
+                   vkCode == VK_VOLUME_DOWN ||
+                   vkCode == VK_VOLUME_UP;
         }
 
         private static bool IsPotentialImeSwitchKey(uint vkCode)
@@ -2050,6 +2348,18 @@ namespace FluentOsdPro
                             if (!IsPotentialImeSwitchKey(vkCode))
                             {
                                 OsdPlacementService.InvalidateCaretCache();
+                                if (!IsNonTypingModifierOrMediaKey(vkCode))
+                                {
+                                    _lastTypingKeystrokeTick = MonotonicTickMs();
+                                    Interlocked.Increment(ref _focusBadgeProbeSeq);
+                                    if (isDown && _statusOsdWindow != null && _statusOsdWindow.IsCurrentlyVisible)
+                                    {
+                                        _uiDispatcher?.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+                                        {
+                                            _statusOsdWindow?.HandleUserTypingKeystroke();
+                                        }));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2067,6 +2377,18 @@ namespace FluentOsdPro
                             if (!IsPotentialImeSwitchKey(vkCode))
                             {
                                 OsdPlacementService.InvalidateCaretCache();
+                                if (!IsNonTypingModifierOrMediaKey(vkCode))
+                                {
+                                    _lastTypingKeystrokeTick = MonotonicTickMs();
+                                    Interlocked.Increment(ref _focusBadgeProbeSeq);
+                                    if (isDown && _statusOsdWindow != null && _statusOsdWindow.IsCurrentlyVisible)
+                                    {
+                                        _uiDispatcher?.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+                                        {
+                                            _statusOsdWindow?.HandleUserTypingKeystroke();
+                                        }));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2442,9 +2764,11 @@ namespace FluentOsdPro
             _desktopSwitchEndTimer?.Stop();
             _desktopSwitchSafetyTimer?.Stop();
             _virtualDesktopWatchdogTimer?.Stop();
+            _focusCaretBadgeTimer?.Stop();
 
             _imeMonitor?.Dispose();
             _imeMonitor = null;
+            ImeHookCaretBridge.Shutdown();
             AudioVolumeController.Shutdown();
 
             if (_lastCheckedTaskbarRemoteSuppressed)
@@ -2469,6 +2793,18 @@ namespace FluentOsdPro
             {
                 UnhookWinEvent(_winEventHookShow);
                 _winEventHookShow = IntPtr.Zero;
+            }
+
+            if (_winEventHookFocus != IntPtr.Zero)
+            {
+                UnhookWinEvent(_winEventHookFocus);
+                _winEventHookFocus = IntPtr.Zero;
+            }
+
+            if (_winEventHookNameChange != IntPtr.Zero)
+            {
+                UnhookWinEvent(_winEventHookNameChange);
+                _winEventHookNameChange = IntPtr.Zero;
             }
 
             if (_focusParkingHwnd != IntPtr.Zero)

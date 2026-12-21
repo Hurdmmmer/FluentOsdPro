@@ -57,6 +57,11 @@ namespace FluentOsdPro
         private const double MaximumFlyoutWidthDip = 210.0;
         private const double HorizontalChromeDip = 33.0;
         private const double WindowHeightDip = 26.0;
+        private const double CompactBadgeSizeDip = 26.0;
+        private const double CompactBadgeDurationMs = 1400.0;
+        private const long PassiveTypingMinVisibleMs = 550L;
+        private const long ActiveCompactTypingMinVisibleMs = 850L;
+        private const long ActiveBannerTypingMinVisibleMs = 600L;
         private const double EnterDurationMs = 130.0;
         private const double ExitDurationMs = 65.0;
         private const double DefaultVisibleDurationMs = 1800.0;
@@ -87,6 +92,24 @@ namespace FluentOsdPro
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmFlush();
+
+        private const int DwmwaCloak = 13;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        private static void SetDwmCloaked(IntPtr hwnd, bool cloak)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int val = cloak ? 1 : 0;
+                DwmSetWindowAttribute(hwnd, DwmwaCloak, ref val, sizeof(int));
+            }
+            catch
+            {
+            }
+        }
 
         private static void ClearWindowClassBackgroundBrush(IntPtr hwnd)
         {
@@ -143,6 +166,7 @@ namespace FluentOsdPro
         private SolidColorBrush _dimmedForegroundBrush;
         private SolidColorBrush _activeAccentBrush;
         private SolidColorBrush _neutralBadgeBgBrush;
+        private SolidColorBrush _dimmedBadgeBgBrush;
         private SolidColorBrush _activeBadgeFgBrush;
 
         private WindowMotionPhase _motionPhase = WindowMotionPhase.Hidden;
@@ -158,12 +182,25 @@ namespace FluentOsdPro
         private long _lastLockedCaretVersion = -1;
         private IntPtr _lastLockedFgHwnd = IntPtr.Zero;
         private OsdPosition _lastLockedPositionMode = OsdPosition.SameAsVolume;
+        private bool _lastLockedWasCompact;
+        private bool _isCompactBadgeMode;
+        private bool _isPassiveFocusBadge;
+        private long _shownAtTickMs;
+        private bool _pendingFirstFrameReveal;
+        private int _revealSeq;
+        private long _revealRequestedAtTick;
+        private bool _pendingRevealAnimate;
+        private OsdAnimationStyle _pendingRevealStyle;
+        private double _pendingRevealEnterMs;
+        private double _pendingRevealStartTop;
+        private EventHandler _revealRenderHandler;
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
         private Border _surface;
         private Grid _outerGrid;
+        private ColumnDefinition _titleColumn;
         private ScaleTransform _contentScale;
         private Border _iconBadge;
         private TextBlock _iconText;
@@ -257,9 +294,14 @@ namespace FluentOsdPro
         }
 
         public bool IsCurrentlyVisible =>
+            _pendingFirstFrameReveal ||
             _motionPhase == WindowMotionPhase.Entering ||
             _motionPhase == WindowMotionPhase.Visible ||
             _motionPhase == WindowMotionPhase.Exiting;
+
+        public bool IsPassiveFocusBadgeVisible => IsCurrentlyVisible && _isPassiveFocusBadge;
+
+        public bool IsActiveOsdVisible => IsCurrentlyVisible && !_isPassiveFocusBadge;
 
         private void BuildVisualTree()
         {
@@ -281,7 +323,8 @@ namespace FluentOsdPro
             _contentScale = new ScaleTransform(1.0, 1.0);
             _outerGrid.RenderTransform = _contentScale;
             _outerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            _outerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            _titleColumn = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
+            _outerGrid.ColumnDefinitions.Add(_titleColumn);
 
             FontFamily cjkFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI, Microsoft YaHei");
 
@@ -409,6 +452,37 @@ namespace FluentOsdPro
             ApplyCurrentTheme(force: true);
         }
 
+        protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+
+            // Prevent WPF's default WM_DPICHANGED suggestedRect scaling from distorting our fixed DIP size
+            // (e.g. turning 26 DIP into 43.3 DIP on 150%->250% or 15.6 DIP on 250%->150%).
+            _currentDpiX = newDpi.DpiScaleX > 0 ? newDpi.DpiScaleX : 1.0;
+            _currentDpiY = newDpi.DpiScaleY > 0 ? newDpi.DpiScaleY : 1.0;
+            Width = _flyoutWidthDip;
+            Height = _flyoutHeightDip;
+            UpdateLayout();
+
+            if (_hwnd != IntPtr.Zero && IsWindowVisible(_hwnd))
+            {
+                int wPx = Math.Max(1, (int)Math.Round(_flyoutWidthDip * _currentDpiX));
+                int hPx = Math.Max(1, (int)Math.Round(_flyoutHeightDip * _currentDpiY));
+                SetWindowPos(
+                    _hwnd,
+                    HwndTopMost,
+                    0,
+                    0,
+                    wPx,
+                    hPx,
+                    0x0002 /* SWP_NOMOVE */ | SwpNoActivate | SwpNoOwnerZOrder);
+            }
+
+            Program.LogInfo("[StatusOSD] OnDpiChanged clamped size to " + _flyoutWidthDip + "x" + _flyoutHeightDip +
+                            " DIP (" + oldDpi.DpiScaleX.ToString("0.00", CultureInfo.InvariantCulture) + "->" +
+                            _currentDpiX.ToString("0.00", CultureInfo.InvariantCulture) + ")");
+        }
+
         private IntPtr WindowMessageHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
             if (msg == WmMouseActivate)
@@ -424,7 +498,6 @@ namespace FluentOsdPro
             }
 
             if (msg == WmDisplayChange ||
-                msg == WmDpiChanged ||
                 msg == WmPowerBroadcast ||
                 msg == WmDwmCompositionChanged)
             {
@@ -434,6 +507,21 @@ namespace FluentOsdPro
                 _needsForceRestyle = true;
                 TaskbarMicaSync.NotifySettingChange();
                 ScheduleDisplayRecovery();
+            }
+            else if (msg == WmDpiChanged)
+            {
+                _lastAppliedDark = null;
+                _lastAppliedAcrylic = null;
+                if (_pendingFirstFrameReveal || IsCurrentlyVisible)
+                {
+                    // While cloaked for first-frame commit or actively visible, let WPF apply its native DPI
+                    // scaling cleanly without redundantly re-applying DWM acrylic mid-frame.
+                    Program.LogInfo("[StatusOSD] WM_DPICHANGED native DPI sync (wParam=0x" + wParam.ToInt64().ToString("X", CultureInfo.InvariantCulture) + ", cloaked=" + _pendingFirstFrameReveal + ", visible=" + IsCurrentlyVisible + ")");
+                }
+                else
+                {
+                    _needsForceRestyle = true;
+                }
             }
             else if (msg == WmSettingChange ||
                      msg == WmThemeChanged ||
@@ -505,7 +593,10 @@ namespace FluentOsdPro
 
             if (IsCurrentlyVisible)
             {
-                RepositionIfStackedAboveVolume();
+                if (!_isCompactBadgeMode)
+                {
+                    RepositionIfStackedAboveVolume();
+                }
                 InvalidateVisual();
                 UpdateLayout();
             }
@@ -521,6 +612,7 @@ namespace FluentOsdPro
 
             _hideTimer.Stop();
             _displayRecoveryTimer.Stop();
+            CancelPendingFirstFrameReveal();
             StopMotionLoop();
             if (_hwndSource != null)
             {
@@ -577,6 +669,7 @@ namespace FluentOsdPro
 
         public void ShowCapsLock(bool isOn)
         {
+            _isPassiveFocusBadge = false;
             bool zh = ThemeService.IsSystemChinese();
             string label = isOn
                 ? (zh ? "大写锁定 · 开启" : "Caps Lock · On")
@@ -598,11 +691,157 @@ namespace FluentOsdPro
                 return;
             }
 
+            _isPassiveFocusBadge = false;
             bool zh = ThemeService.IsSystemChinese();
-            string badgeGlyph;
-            string labelText;
-            bool isNativeActive;
+            ResolveInputMethodVisual(snapshot, zh, out string badgeGlyph, out string labelText, out bool isNativeActive);
 
+            string fixedRef = zh ? "简体拼音" : "Chinese";
+
+            PresentMessage(
+                visualMode: OsdVisualMode.InputMethod,
+                badgeGlyph: badgeGlyph,
+                title: labelText,
+                isEnabled: isNativeActive,
+                fixedWidthReference: fixedRef);
+        }
+
+        /// <summary>
+        /// Displays a compact macOS-style single-glyph square badge right beside an explicitly located text caret
+        /// when the user clicks or switches focus into an editable field. Automatically fades out on typing.
+        /// </summary>
+        public void ShowFocusCaretBadge(InputMethodSnapshot snapshot, bool capsLockOn, ExactCaretAnchor anchor)
+        {
+            if (snapshot == null || IsActiveOsdVisible)
+            {
+                return;
+            }
+
+            EnsurePrewarmed();
+            TaskbarMicaSync.RefreshIfNeeded();
+
+            _isPassiveFocusBadge = true;
+            _shownAtTickMs = StopwatchTickMs();
+            ApplyCompactLayoutMode(true);
+
+            OsdAnimationStyle animStyle = AppSettings.Current.StatusOsdAnimationStyle;
+            bool animate = animStyle != OsdAnimationStyle.None;
+            bool wasVisible = IsCurrentlyVisible;
+
+            OsdVisualMode visualMode;
+            string badgeGlyph;
+            bool isEnabled;
+
+            if (capsLockOn && AppSettings.Current.CapsLockFlyoutEnabled)
+            {
+                visualMode = OsdVisualMode.CapsLock;
+                badgeGlyph = string.Empty;
+                isEnabled = true;
+            }
+            else
+            {
+                visualMode = OsdVisualMode.InputMethod;
+                ResolveInputMethodVisual(snapshot, ThemeService.IsSystemChinese(), out badgeGlyph, out _, out isEnabled);
+            }
+
+            _iconText.Text = badgeGlyph;
+            bool isLock = visualMode == OsdVisualMode.CapsLock;
+            _lockSymbol.Visibility = isLock ? Visibility.Visible : Visibility.Collapsed;
+            _iconText.Visibility = isLock ? Visibility.Collapsed : Visibility.Visible;
+
+            bool forceStyle = !wasVisible || _needsForceRestyle;
+            _needsForceRestyle = false;
+            ApplyCurrentTheme(force: forceStyle, forceResetAccent: forceStyle);
+
+            _lastVisualMode = visualMode;
+            _lastStateEnabled = isEnabled;
+            _lastBadgeGlyph = badgeGlyph;
+            _lastTitleText = string.Empty;
+            _lastDetailText = string.Empty;
+
+            ResetStateAnimations();
+            SetStateBaseValues(visualMode, isEnabled);
+            UpdateCompactBadgeBounds();
+
+            OsdPlacement placement = OsdPlacementService.CalculateAtExactCaret(
+                _flyoutWidthDip,
+                _flyoutHeightDip,
+                anchor);
+
+            _lastLockedFgHwnd = anchor.Hwnd;
+            _lastLockedCaretVersion = OsdPlacementService.CaretInvalidationVersion;
+            _lastLockedPositionMode = OsdPosition.FollowCursor;
+            _lastLockedWasCompact = true;
+
+            double compactDur = Math.Min(CompactBadgeDurationMs, Clamp(AppSettings.Current.OsdDisplayDurationMs, 800, 4000));
+            PresentOsdWindow(placement, animate, animStyle, durationOverrideMs: compactDur);
+        }
+
+        /// <summary>
+        /// Dismisses the status OSD cleanly when the user starts typing:
+        /// - Passive focus caret badge: immediately dismisses (0ms).
+        /// - Active switch OSD (compact caret badge or bottom-center full capsule): enforces a 300ms minimum
+        ///   visibility floor so rapid Shift+typing still gives clear visual confirmation before sliding away.
+        /// </summary>
+        public void HandleUserTypingKeystroke()
+        {
+            if (!IsCurrentlyVisible || _motionPhase == WindowMotionPhase.Exiting)
+            {
+                return;
+            }
+
+            long elapsedMs = Math.Max(0L, StopwatchTickMs() - _shownAtTickMs);
+            long minFloorMs = _isPassiveFocusBadge
+                ? PassiveTypingMinVisibleMs
+                : (_isCompactBadgeMode ? ActiveCompactTypingMinVisibleMs : ActiveBannerTypingMinVisibleMs);
+
+            if (elapsedMs >= minFloorMs)
+            {
+                Program.LogInfo("[StatusOSD] Typing dismiss (passive=" + _isPassiveFocusBadge + ", compact=" + _isCompactBadgeMode + ", elapsed=" + elapsedMs + "ms, floor=" + minFloorMs + "ms)");
+                TriggerFastDismiss();
+            }
+            else
+            {
+                double remainMs = Math.Max(40.0, minFloorMs - elapsedMs);
+                _hideTimer.Stop();
+                _hideTimer.Interval = TimeSpan.FromMilliseconds(remainMs);
+                _hideTimer.Start();
+                Program.LogInfo("[StatusOSD] Typing short-arm hide in " + Math.Round(remainMs) + "ms (passive=" + _isPassiveFocusBadge + ", compact=" + _isCompactBadgeMode + ", elapsed=" + elapsedMs + "ms)");
+            }
+        }
+
+        private void TriggerFastDismiss()
+        {
+            _hideTimer.Stop();
+            if (_pendingFirstFrameReveal || _isCompactBadgeMode)
+            {
+                CompleteHide();
+                return;
+            }
+
+            OsdAnimationStyle style = AppSettings.Current.StatusOsdAnimationStyle;
+            if (style == OsdAnimationStyle.None)
+            {
+                CompleteHide();
+                return;
+            }
+
+            const double fastExitMs = 55.0;
+            PlayExitScaleAnimation(fastExitMs);
+            StartWindowMotion(
+                WindowMotionPhase.Exiting,
+                _currentTopDip,
+                _activePlacement.StartTop,
+                fastExitMs,
+                ensureShown: false);
+        }
+
+        private static void ResolveInputMethodVisual(
+            InputMethodSnapshot snapshot,
+            bool zh,
+            out string badgeGlyph,
+            out string labelText,
+            out bool isNativeActive)
+        {
             if (snapshot.LanguageFamily == InputLanguageFamily.Japanese)
             {
                 if (snapshot.ConversionMode == InputConversionModeKind.Katakana)
@@ -637,15 +876,69 @@ namespace FluentOsdPro
                 labelText = "English";
                 isNativeActive = false;
             }
+        }
 
-            string fixedRef = zh ? "简体拼音" : "Chinese";
+        private void ApplyCompactLayoutMode(bool compact)
+        {
+            if (_isCompactBadgeMode == compact)
+            {
+                return;
+            }
 
-            PresentMessage(
-                visualMode: OsdVisualMode.InputMethod,
-                badgeGlyph: badgeGlyph,
-                title: labelText,
-                isEnabled: isNativeActive,
-                fixedWidthReference: fixedRef);
+            _isCompactBadgeMode = compact;
+            if (compact)
+            {
+                _surface.CornerRadius = new CornerRadius(6);
+                _surface.Padding = new Thickness(3);
+                _outerGrid.HorizontalAlignment = HorizontalAlignment.Center;
+                _outerGrid.VerticalAlignment = VerticalAlignment.Center;
+                if (_titleColumn != null) _titleColumn.Width = new GridLength(0);
+                _iconBadge.Width = 20;
+                _iconBadge.Height = 20;
+                _iconBadge.CornerRadius = new CornerRadius(4.5);
+                _iconBadge.Margin = new Thickness(0);
+                _iconBadge.HorizontalAlignment = HorizontalAlignment.Center;
+                _iconBadge.VerticalAlignment = VerticalAlignment.Center;
+                _iconText.FontSize = 11.8;
+                _lockSymbol.Width = 14.0;
+                _lockSymbol.Height = 14.0;
+                _titleText.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                _surface.CornerRadius = new CornerRadius(5);
+                _surface.Padding = new Thickness(5, 3, 7, 3);
+                _outerGrid.HorizontalAlignment = HorizontalAlignment.Stretch;
+                _outerGrid.VerticalAlignment = VerticalAlignment.Center;
+                if (_titleColumn != null) _titleColumn.Width = new GridLength(1, GridUnitType.Star);
+                _iconBadge.Width = 16;
+                _iconBadge.Height = 16;
+                _iconBadge.CornerRadius = new CornerRadius(3.2);
+                _iconBadge.Margin = new Thickness(0, 0, 5, 0);
+                _iconBadge.HorizontalAlignment = HorizontalAlignment.Left;
+                _iconBadge.VerticalAlignment = VerticalAlignment.Center;
+                _iconText.FontSize = 10.5;
+                _lockSymbol.Width = 13.0;
+                _lockSymbol.Height = 13.0;
+                _titleText.Visibility = Visibility.Visible;
+            }
+        }
+
+        private void UpdateCompactBadgeBounds()
+        {
+            double scale = Clamp(AppSettings.Current.OsdScalePercent / 100.0, 0.85, 1.45);
+            if (_surfaceLayoutScale != null)
+            {
+                _surfaceLayoutScale.ScaleX = scale;
+                _surfaceLayoutScale.ScaleY = scale;
+            }
+
+            double sizeDip = Math.Ceiling(CompactBadgeSizeDip * scale);
+            _flyoutWidthDip = sizeDip;
+            _flyoutHeightDip = sizeDip;
+            Width = _flyoutWidthDip;
+            Height = _flyoutHeightDip;
+            UpdateLayout();
         }
 
         private void PresentMessage(
@@ -661,6 +954,34 @@ namespace FluentOsdPro
             OsdAnimationStyle animStyle = AppSettings.Current.StatusOsdAnimationStyle;
             bool animate = animStyle != OsdAnimationStyle.None;
             bool wasVisible = IsCurrentlyVisible;
+            _shownAtTickMs = StopwatchTickMs();
+
+            IntPtr curFg = GetForegroundWindow();
+            long curCaretVer = OsdPlacementService.CaretInvalidationVersion;
+            OsdPosition posMode = AppSettings.Current.StatusOsdPosition;
+
+            bool reuseLockedPlacement =
+                wasVisible &&
+                posMode == OsdPosition.FollowCursor &&
+                _lastLockedPositionMode == OsdPosition.FollowCursor &&
+                curFg != IntPtr.Zero &&
+                curFg == _lastLockedFgHwnd &&
+                curCaretVer == _lastLockedCaretVersion;
+
+            bool useCompactCaretBadge = false;
+            ExactCaretAnchor resolvedCaret = default;
+            if (reuseLockedPlacement)
+            {
+                useCompactCaretBadge = _lastLockedWasCompact;
+            }
+            else if (posMode == OsdPosition.FollowCursor &&
+                     OsdPlacementService.TryResolveExactCaretForActiveOsd(out resolvedCaret))
+            {
+                useCompactCaretBadge = true;
+                Program.RecordActiveOsdAnchor(curFg, resolvedCaret);
+            }
+
+            ApplyCompactLayoutMode(useCompactCaretBadge);
 
             _iconText.Text = badgeGlyph;
             bool isLock = visualMode == OsdVisualMode.CapsLock;
@@ -677,7 +998,10 @@ namespace FluentOsdPro
 
             AnimateState(visualMode, isEnabled, badgeGlyph, animStyle, animate && wasVisible);
             _titleText.Text = title;
-            AnimateLabels(visualMode, title, animStyle, animate && wasVisible);
+            if (!useCompactCaretBadge)
+            {
+                AnimateLabels(visualMode, title, animStyle, animate && wasVisible);
+            }
 
             _lastVisualMode = visualMode;
             _lastStateEnabled = isEnabled;
@@ -686,63 +1010,58 @@ namespace FluentOsdPro
             _lastDetailText = string.Empty;
 
             ApplyBadgeColors(isEnabled);
-            UpdateFlyoutWidth(title, fixedWidthReference);
-
-            Rect? stackAboveVolume = null;
-            if (AppSettings.Current.StatusOsdPosition == OsdPosition.SameAsVolume &&
-                Program.TryGetVisibleVolumeOsdDipBounds(out Rect volBounds))
+            if (useCompactCaretBadge)
             {
-                stackAboveVolume = volBounds;
-            }
-
-            IntPtr curFg = GetForegroundWindow();
-            long curCaretVer = OsdPlacementService.CaretInvalidationVersion;
-            OsdPosition posMode = AppSettings.Current.StatusOsdPosition;
-
-            OsdPlacement placement;
-            if (wasVisible &&
-                posMode == OsdPosition.FollowCursor &&
-                _lastLockedPositionMode == OsdPosition.FollowCursor &&
-                curFg != IntPtr.Zero &&
-                curFg == _lastLockedFgHwnd &&
-                curCaretVer == _lastLockedCaretVersion)
-            {
-                // Lock position in-place when toggling Shift repeatedly without typing/moving the caret!
-                placement = _activePlacement;
+                UpdateCompactBadgeBounds();
             }
             else
             {
+                UpdateFlyoutWidth(title, fixedWidthReference);
+            }
+
+            OsdPlacement placement;
+            if (reuseLockedPlacement)
+            {
+                // Lock position in-place when toggling Shift repeatedly without moving the caret
+                placement = _activePlacement;
+            }
+            else if (useCompactCaretBadge)
+            {
+                placement = OsdPlacementService.CalculateAtExactCaret(
+                    _flyoutWidthDip,
+                    _flyoutHeightDip,
+                    resolvedCaret);
+                _lastLockedFgHwnd = curFg;
+                _lastLockedCaretVersion = curCaretVer;
+                _lastLockedPositionMode = posMode;
+                _lastLockedWasCompact = true;
+            }
+            else
+            {
+                Rect? stackAboveVolume = null;
+                OsdPosition fallbackMode = posMode == OsdPosition.FollowCursor ? OsdPosition.SameAsVolume : posMode;
+                if (fallbackMode == OsdPosition.SameAsVolume &&
+                    Program.TryGetVisibleVolumeOsdDipBounds(out Rect volBounds))
+                {
+                    stackAboveVolume = volBounds;
+                }
+
                 placement = OsdPlacementService.Calculate(
                     this,
                     _flyoutWidthDip,
                     _flyoutHeightDip,
-                    posMode,
+                    fallbackMode,
                     stackAboveVolume);
                 _lastLockedFgHwnd = curFg;
                 _lastLockedCaretVersion = curCaretVer;
                 _lastLockedPositionMode = posMode;
+                _lastLockedWasCompact = false;
             }
-            if (!wasVisible && _hwnd != IntPtr.Zero)
-            {
-                bool monitorChanged = Math.Abs(_currentDpiX - placement.DpiScaleX) > 0.01 ||
-                                      Math.Abs(_currentLeftDip - placement.Left) > 40.0;
-                _currentDpiX = placement.DpiScaleX;
-                _currentDpiY = placement.DpiScaleY;
-                if (monitorChanged)
-                {
-                    int preW = Math.Max(1, (int)Math.Round(_flyoutWidthDip * _currentDpiX));
-                    int preH = Math.Max(1, (int)Math.Round(_flyoutHeightDip * _currentDpiY));
-                    SetWindowPos(
-                        _hwnd,
-                        HwndTopMost,
-                        placement.LeftPx,
-                        placement.FinalTopPx,
-                        preW,
-                        preH,
-                        SwpNoActivate | SwpNoOwnerZOrder);
-                    UpdateLayout();
-                }
-            }
+
+            Program.LogInfo("[StatusOSD] Present mode=" + visualMode +
+                            " compact=" + useCompactCaretBadge +
+                            " locked=" + reuseLockedPlacement +
+                            " pos=(" + placement.Left + "," + placement.FinalTop + ") size=" + _flyoutWidthDip + "x" + _flyoutHeightDip);
 
             PresentOsdWindow(placement, animate, animStyle);
         }
@@ -789,6 +1108,9 @@ namespace FluentOsdPro
             _dimmedForegroundBrush = CreateFrozenBrush(dimmedTextColor);
             _activeAccentBrush = CreateFrozenBrush(badgeFillColor);
             _neutralBadgeBgBrush = CreateFrozenBrush(badgeFillColor);
+            _dimmedBadgeBgBrush = CreateFrozenBrush(isLight
+                ? Color.FromArgb(0x22, 0x14, 0x14, 0x16)
+                : Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF));
             _activeBadgeFgBrush = CreateFrozenBrush(badgeGlyphContrast);
 
             Foreground = _activeForegroundBrush;
@@ -801,6 +1123,7 @@ namespace FluentOsdPro
             {
                 Background = Brushes.Transparent;
                 _surface.Background = Brushes.Transparent;
+                // Win11 DWM rounded corner already draws a crisp 1px native rim; keep WPF BorderThickness=0 to avoid double borders
                 _surface.BorderThickness = new Thickness(0);
             }
             else
@@ -840,12 +1163,24 @@ namespace FluentOsdPro
             bool isLock = _lastVisualMode == OsdVisualMode.CapsLock;
             if (isLock)
             {
-                _iconBadge.Background = Brushes.Transparent;
-                _iconBadge.BorderThickness = new Thickness(0);
-                SolidColorBrush lockBrush = isEnabled ? (_activeAccentBrush ?? _activeForegroundBrush) : _dimmedForegroundBrush;
-                _lockBodyPath.Fill = lockBrush;
-                _lockDotPath.Fill = lockBrush;
-                _lockShacklePath.Fill = lockBrush;
+                if (_isCompactBadgeMode)
+                {
+                    _iconBadge.Background = isEnabled ? (_activeAccentBrush ?? _neutralBadgeBgBrush) : (_dimmedBadgeBgBrush ?? Brushes.Transparent);
+                    _iconBadge.BorderThickness = new Thickness(0);
+                    SolidColorBrush lockBrush = isEnabled ? (_activeBadgeFgBrush ?? _activeForegroundBrush) : _dimmedForegroundBrush;
+                    _lockBodyPath.Fill = lockBrush;
+                    _lockDotPath.Fill = lockBrush;
+                    _lockShacklePath.Fill = lockBrush;
+                }
+                else
+                {
+                    _iconBadge.Background = Brushes.Transparent;
+                    _iconBadge.BorderThickness = new Thickness(0);
+                    SolidColorBrush lockBrush = isEnabled ? (_activeAccentBrush ?? _activeForegroundBrush) : _dimmedForegroundBrush;
+                    _lockBodyPath.Fill = lockBrush;
+                    _lockDotPath.Fill = lockBrush;
+                    _lockShacklePath.Fill = lockBrush;
+                }
             }
             else
             {
@@ -1213,8 +1548,12 @@ namespace FluentOsdPro
             return b;
         }
 
-        private void PresentOsdWindow(OsdPlacement placement, bool animate, OsdAnimationStyle style)
+        private void PresentOsdWindow(OsdPlacement placement, bool animate, OsdAnimationStyle style, double? durationOverrideMs = null)
         {
+            bool dpiChangedWhileVisible = IsCurrentlyVisible &&
+                                          (Math.Abs(_currentDpiX - placement.DpiScaleX) > 0.01 ||
+                                           Math.Abs(_currentDpiY - placement.DpiScaleY) > 0.01);
+
             _activePlacement = placement;
 
             _currentDpiX = _activePlacement.DpiScaleX;
@@ -1222,18 +1561,11 @@ namespace FluentOsdPro
             _currentLeftDip = _activePlacement.Left;
 
             _hideTimer.Stop();
-            _hideTimer.Interval = TimeSpan.FromMilliseconds(Clamp(AppSettings.Current.OsdDisplayDurationMs, 800, 4000));
+            double visibleMs = durationOverrideMs ?? Clamp(AppSettings.Current.OsdDisplayDurationMs, 800, 4000);
+            _hideTimer.Interval = TimeSpan.FromMilliseconds(visibleMs);
 
-            if (!animate || style == OsdAnimationStyle.None)
-            {
-                StopMotionLoop();
-                _outerGrid.BeginAnimation(UIElement.OpacityProperty, null);
-                _outerGrid.Opacity = 1.0;
-                ApplyWindowBounds(_currentLeftDip, _activePlacement.FinalTop, ensureShown: true);
-                _motionPhase = WindowMotionPhase.Visible;
-                _hideTimer.Start();
-                return;
-            }
+            _outerGrid.BeginAnimation(UIElement.OpacityProperty, null);
+            _outerGrid.Opacity = 1.0;
 
             double enterMs = EnterDurationMs;
             double startTop = _activePlacement.StartTop;
@@ -1254,30 +1586,42 @@ namespace FluentOsdPro
                     break;
             }
 
-            if (_motionPhase == WindowMotionPhase.Hidden)
+            if (_pendingFirstFrameReveal)
             {
-                PlayEntranceContentAnimation(style, enterMs);
-                StartWindowMotion(
-                    WindowMotionPhase.Entering,
-                    startTop,
-                    _activePlacement.FinalTop,
-                    enterMs,
-                    ensureShown: true);
+                _pendingRevealAnimate = animate && style != OsdAnimationStyle.None;
+                _pendingRevealStyle = style;
+                _pendingRevealEnterMs = enterMs;
+                _pendingRevealStartTop = startTop;
+                UpdateLayout();
+            }
+            else if (_motionPhase == WindowMotionPhase.Hidden || dpiChangedWhileVisible)
+            {
+                // Cross-monitor DPI jumps while visible MUST also re-run the DWMWA_CLOAK reveal so
+                // WPF completes OnDpiChanged & re-rasterizes at the new monitor's DPI before uncloaking.
+                StopMotionLoop();
+                BeginOffscreenFirstFrameReveal(animate && style != OsdAnimationStyle.None, style, enterMs, startTop);
             }
             else if (_motionPhase == WindowMotionPhase.Exiting)
             {
-                PlayEntranceContentAnimation(style, enterMs);
-                StartWindowMotion(
-                    WindowMotionPhase.Entering,
-                    _currentTopDip,
-                    _activePlacement.FinalTop,
-                    enterMs,
-                    ensureShown: true);
+                if (animate && style != OsdAnimationStyle.None)
+                {
+                    PlayEntranceContentAnimation(style, enterMs);
+                    StartWindowMotion(
+                        WindowMotionPhase.Entering,
+                        _currentTopDip,
+                        _activePlacement.FinalTop,
+                        enterMs,
+                        ensureShown: true);
+                }
+                else
+                {
+                    StopMotionLoop();
+                    ApplyWindowBounds(_currentLeftDip, _activePlacement.FinalTop, ensureShown: true);
+                    _motionPhase = WindowMotionPhase.Visible;
+                }
             }
             else
             {
-                _outerGrid.BeginAnimation(UIElement.OpacityProperty, null);
-                _outerGrid.Opacity = 1.0;
                 _motionToTopDip = _activePlacement.FinalTop;
                 if (_motionPhase == WindowMotionPhase.Visible)
                 {
@@ -1288,30 +1632,160 @@ namespace FluentOsdPro
             _hideTimer.Start();
         }
 
-        private void PlayEntranceContentAnimation(OsdAnimationStyle style, double enterMs)
+        private void BeginOffscreenFirstFrameReveal(bool animate, OsdAnimationStyle style, double enterMs, double startTop)
+        {
+            CancelPendingFirstFrameReveal();
+            _pendingFirstFrameReveal = true;
+            _pendingRevealAnimate = animate;
+            _pendingRevealStyle = style;
+            _pendingRevealEnterMs = enterMs;
+            _pendingRevealStartTop = startTop;
+            int seq = ++_revealSeq;
+            _revealRequestedAtTick = StopwatchTickMs();
+
+            if (_hwnd != IntPtr.Zero)
+            {
+                // Native DWMWA_CLOAK pattern: place the window DIRECTLY at its target monitor coordinates while cloaked,
+                // so Per-Monitor DPI (WM_DPICHANGED -> OnDpiChanged) switches and WPF lays out at the exact destination DPI BEFORE revealing!
+                double revealTopDip = _isCompactBadgeMode ? _activePlacement.FinalTop : startTop;
+                int xPx = (int)Math.Round(_currentLeftDip * _currentDpiX);
+                int yPx = (int)Math.Round(revealTopDip * _currentDpiY);
+                int wPx = Math.Max(1, (int)Math.Round(_flyoutWidthDip * _currentDpiX));
+                int hPx = Math.Max(1, (int)Math.Round(_flyoutHeightDip * _currentDpiY));
+
+                SetDwmCloaked(_hwnd, true);
+                if (!IsWindowVisible(_hwnd))
+                {
+                    ShowWindow(_hwnd, SwShowNoActivate);
+                }
+                // First move to target monitor (triggers WM_DPICHANGED -> OnDpiChanged while cloaked),
+                // then assert exact logical DIP size and physical pixels at the destination DPI!
+                SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
+                Width = _flyoutWidthDip;
+                Height = _flyoutHeightDip;
+                SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
+                ApplyCurrentTheme(force: true, forceResetAccent: true);
+                InvalidateVisual();
+                UpdateLayout();
+            }
+
+            int framesSeen = 0;
+            _revealRenderHandler = (s, e) =>
+            {
+                framesSeen++;
+                if (framesSeen < 2)
+                {
+                    return;
+                }
+                CommitFirstFrameReveal(seq);
+            };
+            CompositionTarget.Rendering += _revealRenderHandler;
+
+            DispatcherTimer fallback = new DispatcherTimer(DispatcherPriority.Render)
+            {
+                Interval = TimeSpan.FromMilliseconds(32)
+            };
+            fallback.Tick += (s, e) =>
+            {
+                fallback.Stop();
+                CommitFirstFrameReveal(seq);
+            };
+            fallback.Start();
+        }
+
+        private void CommitFirstFrameReveal(int seq)
+        {
+            if (!_pendingFirstFrameReveal || seq != _revealSeq)
+            {
+                return;
+            }
+
+            CancelPendingFirstFrameReveal();
+            long elapsedMs = Math.Max(0, StopwatchTickMs() - _revealRequestedAtTick);
+            Program.LogInfo("[StatusOSD] FirstFrameReveal ready in " + elapsedMs + "ms (compact=" + _isCompactBadgeMode + ", passive=" + _isPassiveFocusBadge + ", dpi=" + _currentDpiX.ToString("0.00", CultureInfo.InvariantCulture) + ")");
+
+            // Ensure logical size matches target DPI cleanly after any WM_DPICHANGED during the cloaked stage
+            Width = _flyoutWidthDip;
+            Height = _flyoutHeightDip;
+            UpdateLayout();
+            try
+            {
+                DwmFlush();
+            }
+            catch
+            {
+            }
+
+            if (!_pendingRevealAnimate || _isCompactBadgeMode)
+            {
+                StopMotionLoop();
+                _motionPhase = WindowMotionPhase.Visible;
+                ApplyWindowBounds(_currentLeftDip, _activePlacement.FinalTop, ensureShown: false);
+                SetDwmCloaked(_hwnd, false);
+                if (_pendingRevealAnimate && _isCompactBadgeMode)
+                {
+                    PlayCompactBadgeSettleAnimation();
+                }
+            }
+            else
+            {
+                PlayEntranceContentAnimation(_pendingRevealStyle, _pendingRevealEnterMs);
+                StartWindowMotion(
+                    WindowMotionPhase.Entering,
+                    _pendingRevealStartTop,
+                    _activePlacement.FinalTop,
+                    _pendingRevealEnterMs,
+                    ensureShown: false);
+                SetDwmCloaked(_hwnd, false);
+            }
+        }
+
+        private void PlayCompactBadgeSettleAnimation()
         {
             _outerGrid.BeginAnimation(UIElement.OpacityProperty, null);
+            _outerGrid.Opacity = 1.0;
             _contentScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
             _contentScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
 
-            double fadeMs = Math.Max(65.0, enterMs * 0.78);
-            _outerGrid.BeginAnimation(
-                UIElement.OpacityProperty,
-                new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(fadeMs))
-                {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                });
+            // Strictly non-overshooting CubicEase (0.95 -> 1.0) so a 24x24 badge never clips or flashes
+            CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            TimeSpan dur = TimeSpan.FromMilliseconds(85);
+            _contentScale.BeginAnimation(
+                ScaleTransform.ScaleXProperty,
+                new DoubleAnimation(0.95, 1.0, dur) { EasingFunction = ease });
+            _contentScale.BeginAnimation(
+                ScaleTransform.ScaleYProperty,
+                new DoubleAnimation(0.95, 1.0, dur) { EasingFunction = ease });
+        }
+
+        private void CancelPendingFirstFrameReveal()
+        {
+            _pendingFirstFrameReveal = false;
+            if (_revealRenderHandler != null)
+            {
+                CompositionTarget.Rendering -= _revealRenderHandler;
+                _revealRenderHandler = null;
+            }
+        }
+
+        private void PlayEntranceContentAnimation(OsdAnimationStyle style, double enterMs)
+        {
+            // Keep foreground Opacity at 1.0 so DWM Acrylic backdrop and content always appear in lockstep
+            _outerGrid.BeginAnimation(UIElement.OpacityProperty, null);
+            _outerGrid.Opacity = 1.0;
+            _contentScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            _contentScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
 
             double fromScale = 0.94;
             IEasingFunction scaleEase = new CubicEase { EasingMode = EasingMode.EaseOut };
             if (style == OsdAnimationStyle.SpringPop)
             {
-                fromScale = 0.93;
+                fromScale = 0.92;
                 scaleEase = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.25 };
             }
             else if (style == OsdAnimationStyle.SmoothFade)
             {
-                fromScale = 0.97;
+                fromScale = 0.96;
                 scaleEase = new SineEase { EasingMode = EasingMode.EaseOut };
             }
             else if (style == OsdAnimationStyle.PulseMorph)
@@ -1329,15 +1803,32 @@ namespace FluentOsdPro
                 new DoubleAnimation(fromScale, 1.0, dur) { EasingFunction = scaleEase });
         }
 
+        private void PlayExitScaleAnimation(double exitMs)
+        {
+            _outerGrid.BeginAnimation(UIElement.OpacityProperty, null);
+            _outerGrid.Opacity = 1.0;
+            TimeSpan dur = TimeSpan.FromMilliseconds(exitMs);
+            SineEase ease = new SineEase { EasingMode = EasingMode.EaseIn };
+            _contentScale.BeginAnimation(
+                ScaleTransform.ScaleXProperty,
+                new DoubleAnimation(1.0, 0.94, dur) { EasingFunction = ease });
+            _contentScale.BeginAnimation(
+                ScaleTransform.ScaleYProperty,
+                new DoubleAnimation(1.0, 0.94, dur) { EasingFunction = ease });
+        }
+
         public void RepositionIfStackedAboveVolume()
         {
-            if (!IsCurrentlyVisible || _motionPhase == WindowMotionPhase.Exiting)
+            if (!IsCurrentlyVisible || _motionPhase == WindowMotionPhase.Exiting || _isCompactBadgeMode)
             {
                 return;
             }
 
+            OsdPosition posMode = AppSettings.Current.StatusOsdPosition;
+            OsdPosition effectiveMode = posMode == OsdPosition.FollowCursor ? OsdPosition.SameAsVolume : posMode;
+
             Rect? stackAboveVolume = null;
-            if (AppSettings.Current.StatusOsdPosition == OsdPosition.SameAsVolume &&
+            if (effectiveMode == OsdPosition.SameAsVolume &&
                 Program.TryGetVisibleVolumeOsdDipBounds(out Rect volBounds))
             {
                 stackAboveVolume = volBounds;
@@ -1347,7 +1838,7 @@ namespace FluentOsdPro
                 this,
                 _flyoutWidthDip,
                 _flyoutHeightDip,
-                AppSettings.Current.StatusOsdPosition,
+                effectiveMode,
                 stackAboveVolume);
 
             _currentDpiX = _activePlacement.DpiScaleX;
@@ -1365,6 +1856,12 @@ namespace FluentOsdPro
         {
             _hideTimer.Stop();
 
+            if (_pendingFirstFrameReveal || _isCompactBadgeMode)
+            {
+                CompleteHide();
+                return;
+            }
+
             OsdAnimationStyle style = AppSettings.Current.StatusOsdAnimationStyle;
             if (style == OsdAnimationStyle.None)
             {
@@ -1373,12 +1870,7 @@ namespace FluentOsdPro
             }
 
             double exitMs = style == OsdAnimationStyle.CrispSlide ? 55.0 : ExitDurationMs;
-            _outerGrid.BeginAnimation(
-                UIElement.OpacityProperty,
-                new DoubleAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(exitMs))
-                {
-                    EasingFunction = new SineEase { EasingMode = EasingMode.EaseIn }
-                });
+            PlayExitScaleAnimation(exitMs);
 
             StartWindowMotion(
                 WindowMotionPhase.Exiting,
@@ -1440,10 +1932,19 @@ namespace FluentOsdPro
 
         private void CompleteHide()
         {
+            CancelPendingFirstFrameReveal();
             StopMotionLoop();
             _motionPhase = WindowMotionPhase.Hidden;
+            _isPassiveFocusBadge = false;
+            _outerGrid.BeginAnimation(UIElement.OpacityProperty, null);
+            _outerGrid.Opacity = 1.0;
+            _contentScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            _contentScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            _contentScale.ScaleX = 1.0;
+            _contentScale.ScaleY = 1.0;
             if (_hwnd != IntPtr.Zero)
             {
+                SetDwmCloaked(_hwnd, false);
                 ShowWindow(_hwnd, SwHide);
             }
         }
@@ -1471,8 +1972,9 @@ namespace FluentOsdPro
                 bool wasHwndVisible = IsWindowVisible(_hwnd);
                 if (!wasHwndVisible)
                 {
-                    SetWindowPos(_hwnd, HwndTopMost, -32000, -32000, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder | SwpNoSendChanging);
+                    SetDwmCloaked(_hwnd, true);
                     ShowWindow(_hwnd, SwShowNoActivate);
+                    SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
                     ApplyCurrentTheme(force: true, forceResetAccent: true);
                     InvalidateVisual();
                     UpdateLayout();
@@ -1483,13 +1985,13 @@ namespace FluentOsdPro
                     catch
                     {
                     }
+                    SetDwmCloaked(_hwnd, false);
                 }
                 else
                 {
                     UpdateLayout();
+                    SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
                 }
-
-                SetWindowPos(_hwnd, HwndTopMost, xPx, yPx, wPx, hPx, SwpNoActivate | SwpNoOwnerZOrder);
             }
             else
             {

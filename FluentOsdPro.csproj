@@ -34,6 +34,7 @@
     <EmbeddedResource Include="Assets\app.ico" LogicalName="FluentOsdPro.Assets.app.ico" Condition="Exists('Assets\app.ico')" />
     <EmbeddedResource Include="Assets\tray_light.ico" LogicalName="FluentOsdPro.Assets.tray_light.ico" Condition="Exists('Assets\tray_light.ico')" />
     <EmbeddedResource Include="Assets\tray_dark.ico" LogicalName="FluentOsdPro.Assets.tray_dark.ico" Condition="Exists('Assets\tray_dark.ico')" />
+    <None Include="Native\FluentOsdImeHook.dll" Link="FluentOsdImeHook.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('Native\FluentOsdImeHook.dll')" />
   </ItemGroup>
 
   <Target Name="StopRunningInstanceBeforeBuild" BeforeTargets="BeforeBuild;CopyFilesToOutputDirectory">
