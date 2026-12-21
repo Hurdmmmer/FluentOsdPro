@@ -55,6 +55,8 @@ namespace FluentOsdPro.Touchpad
         private const long MinSendIntervalMs = 4;
         private const int BurstSplitThresholdMickey = 18;
         private const long TwoFingerScrollCooldownMs = 190;
+        private const long FourFingerGestureCooldownMs = 220;
+        private const long FourFingerLandingGraceMs = 35;
         private const long PendingSilenceTimeoutMs = 75;
         private const long ActiveSilenceSafetyTimeoutMs = 1500;
         private const long RelayGraceDurationMs = 330;
@@ -76,6 +78,11 @@ namespace FluentOsdPro.Touchpad
         private double _twoFingerStartMmX;
         private double _twoFingerStartMmY;
         private long _lastTwoFingerSeenTickMs = -10000;
+
+        // 4-finger gesture (virtual desktop swipe) lockout state
+        private bool _fourFingerGestureLockActive;
+        private long _lastFourFingerSeenTickMs = -10000;
+        private long _pendingThreeEnterTickMs;
 
         // Matched-ContactId previous frame snapshot (fixed arrays, zero GC allocation)
         private readonly TouchpadFingerPoint[] _prevContacts = new TouchpadFingerPoint[4];
@@ -366,7 +373,12 @@ namespace FluentOsdPro.Touchpad
             {
                 if (count != 3)
                 {
-                    if (count == 2)
+                    if (count >= 4)
+                    {
+                        _fourFingerGestureLockActive = true;
+                        _lastFourFingerSeenTickMs = now;
+                    }
+                    else if (count == 2)
                     {
                         _lastTwoFingerSeenTickMs = now;
                         _twoFingerProbeId = contacts[0].ContactId;
@@ -402,6 +414,10 @@ namespace FluentOsdPro.Touchpad
                 {
                     _twoFingerScrollLockActive = false;
                 }
+                if (_fourFingerGestureLockActive && now - _lastFourFingerSeenTickMs >= 110)
+                {
+                    _fourFingerGestureLockActive = false;
+                }
                 return;
             }
 
@@ -412,11 +428,22 @@ namespace FluentOsdPro.Touchpad
                 {
                     _twoFingerScrollLockActive = false;
                 }
+                if (_fourFingerGestureLockActive && now - _lastFourFingerSeenTickMs >= FourFingerGestureCooldownMs)
+                {
+                    _fourFingerGestureLockActive = false;
+                }
                 return;
             }
 
             if (count == 2)
             {
+                if (_fourFingerGestureLockActive)
+                {
+                    // Still lifting off from a 4-finger virtual desktop swipe (4->3->2->0)
+                    _lastFourFingerSeenTickMs = now;
+                    return;
+                }
+
                 _lastTwoFingerSeenTickMs = now;
                 if (!TryFindContactById(contacts, _twoFingerProbeId, out TouchpadFingerPoint p2))
                 {
@@ -438,6 +465,15 @@ namespace FluentOsdPro.Touchpad
 
             if (count >= 4)
             {
+                _fourFingerGestureLockActive = true;
+                _lastFourFingerSeenTickMs = now;
+                return;
+            }
+
+            if (_fourFingerGestureLockActive && (now - _lastFourFingerSeenTickMs) < FourFingerGestureCooldownMs)
+            {
+                // Ignore trailing 3 fingers during 4-finger virtual desktop swipe lift-off
+                _lastFourFingerSeenTickMs = now;
                 return;
             }
 
@@ -447,11 +483,13 @@ namespace FluentOsdPro.Touchpad
                 return;
             }
 
+            _fourFingerGestureLockActive = false;
             _twoFingerScrollLockActive = false;
             CapturePrevContacts(contacts);
             UpdateRepresentativeNorm(contacts);
             _pendingMmX = 0.0;
             _pendingMmY = 0.0;
+            _pendingThreeEnterTickMs = now;
             _mickeyCarryX = 0.0;
             _mickeyCarryY = 0.0;
             _batchMickeyX = 0;
@@ -478,6 +516,11 @@ namespace FluentOsdPro.Touchpad
 
             _pendingMmX += dxMm;
             _pendingMmY += dyMm;
+            if ((now - _pendingThreeEnterTickMs) < FourFingerLandingGraceMs)
+            {
+                // Brief 35ms landing confirmation window so a 4th finger landing for virtual-desktop swipe never misfires a drag
+                return;
+            }
             if ((_pendingMmX * _pendingMmX) + (_pendingMmY * _pendingMmY) < (StartMoveThresholdMm * StartMoveThresholdMm))
             {
                 return;
@@ -522,6 +565,8 @@ namespace FluentOsdPro.Touchpad
         {
             if (count >= 4)
             {
+                _fourFingerGestureLockActive = true;
+                _lastFourFingerSeenTickMs = now;
                 ResetToIdle(releaseLeftIfDown: true, "FourFingers");
                 return;
             }
@@ -639,6 +684,8 @@ namespace FluentOsdPro.Touchpad
         {
             if (count >= 4)
             {
+                _fourFingerGestureLockActive = true;
+                _lastFourFingerSeenTickMs = now;
                 ResetToIdle(releaseLeftIfDown: true, "FourFingersInRelay");
                 return;
             }

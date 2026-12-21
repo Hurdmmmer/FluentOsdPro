@@ -1535,7 +1535,8 @@ namespace FluentOsdPro
             bool isTerminalHost = GetWindowClassNameSafe(GetForegroundWindow()).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
 
             // macOS / InputSourcePro rule: reject non-editable UI controls (Hyperlink, Static Text, Button, TabItem, ListItem, Image, etc.)
-            if (hasControlType && IsNonEditableUiaControlType(controlTypeId))
+            // Exception: Windows Terminal's TermControl exposes itself as ControlType.Text (50020) with a live TextPattern selection caret.
+            if (hasControlType && !isTerminalHost && IsNonEditableUiaControlType(controlTypeId))
             {
                 return false;
             }
@@ -1983,13 +1984,12 @@ namespace FluentOsdPro
 
             try
             {
+                bool isTerminalHost = GetWindowClassNameSafe(GetForegroundWindow()).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
                 ControlType ct = element.Current.ControlType;
-                if (ct != null && IsNonEditableUiaControlType(ct.Id))
+                if (ct != null && !isTerminalHost && IsNonEditableUiaControlType(ct.Id))
                 {
                     return false;
                 }
-
-                bool isTerminalHost = GetWindowClassNameSafe(GetForegroundWindow()).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
                 bool hasEditableValuePattern = false;
                 if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object valPatObj) &&
                     valPatObj is ValuePattern vp)
