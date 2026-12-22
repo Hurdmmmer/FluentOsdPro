@@ -269,6 +269,11 @@ namespace FluentOsdPro
         private static DispatcherTimer _focusCaretBadgeTimer;
         private static DispatcherTimer _passiveFollowTimer;
         private static int _passiveFollowInFlight;
+        private static volatile bool _passiveFocusBadgeVisibleFast;
+        private static int _pendingScrollDismissDispatch;
+        private static bool _pendingAppSwitchSinceLastShow;
+
+        public static bool IsPassiveFocusBadgeVisibleFast => _passiveFocusBadgeVisibleFast;
 
         private static long _lastTypingKeystrokeTick = -10000L;
         private static IntPtr _lastFocusBadgeFg = IntPtr.Zero;
@@ -1226,6 +1231,9 @@ namespace FluentOsdPro
 
         public static void StartPassiveCaretFollow()
         {
+            _passiveFocusBadgeVisibleFast = true;
+            Volatile.Write(ref _pendingScrollDismissDispatch, 0);
+
             if (_passiveFollowTimer == null)
             {
                 _passiveFollowTimer = new DispatcherTimer(DispatcherPriority.Background)
@@ -1243,7 +1251,32 @@ namespace FluentOsdPro
 
         public static void StopPassiveCaretFollow()
         {
+            _passiveFocusBadgeVisibleFast = false;
             _passiveFollowTimer?.Stop();
+        }
+
+        /// <summary>
+        /// Lock-free, zero-hook notification called from the dedicated RawInput thread on mouse wheel
+        /// or 2-finger touchpad scrolling to immediately dismiss the passive caret badge while browsing.
+        /// </summary>
+        public static void NotifyUserScrolledFromRawInput(string source)
+        {
+            if (!_passiveFocusBadgeVisibleFast)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _pendingScrollDismissDispatch, 1, 0) != 0)
+            {
+                return;
+            }
+
+            _passiveFocusBadgeVisibleFast = false;
+            _uiDispatcher?.BeginInvoke(DispatcherPriority.Send, new Action(() =>
+            {
+                Volatile.Write(ref _pendingScrollDismissDispatch, 0);
+                _statusOsdWindow?.HidePassiveFocusBadgeNow("UserScrolled_" + source);
+            }));
         }
 
         private static void OnPassiveFollowTimerTick(object sender, EventArgs e)
@@ -1368,7 +1401,7 @@ namespace FluentOsdPro
 
             string trigger = _pendingFocusBadgeTrigger;
             string currentTitle = GetWindowTitleSafe(fg);
-            bool windowChanged = fg != _lastFocusBadgeFg;
+            bool windowChanged = fg != _lastFocusBadgeFg || _pendingAppSwitchSinceLastShow;
             bool titleChanged = !windowChanged &&
                                 !string.IsNullOrEmpty(currentTitle) &&
                                 !string.Equals(currentTitle, _lastFocusBadgeTitle, StringComparison.Ordinal);
@@ -1381,6 +1414,7 @@ namespace FluentOsdPro
 
             int seq = Interlocked.Increment(ref _focusBadgeProbeSeq);
             bool isAppSwitch = windowChanged;
+            _pendingAppSwitchSinceLastShow = false;
             Task.Run(() =>
             {
                 try
@@ -1431,7 +1465,7 @@ namespace FluentOsdPro
 
                         long now = MonotonicTickMs();
                         string liveTitle = GetWindowTitleSafe(fg);
-                        bool isNewWindow = fg != _lastFocusBadgeFg;
+                        bool isNewWindow = fg != _lastFocusBadgeFg || isAppSwitch;
                         bool isNewTabOrFile = !isNewWindow &&
                                               !string.IsNullOrEmpty(liveTitle) &&
                                               !string.Equals(liveTitle, _lastFocusBadgeTitle, StringComparison.Ordinal);
@@ -2151,6 +2185,7 @@ namespace FluentOsdPro
             }
 
             _lastForegroundHwnd = effectiveHwnd;
+            _pendingAppSwitchSinceLastShow = true;
 
             if (isTarget)
             {

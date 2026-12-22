@@ -458,7 +458,12 @@ namespace FluentOsdPro.Touchpad
                     if ((dx * dx) + (dy * dy) >= (TwoFingerScrollDetectMm * TwoFingerScrollDetectMm))
                     {
                         _twoFingerScrollLockActive = true;
+                        Program.NotifyUserScrolledFromRawInput("TouchpadTwoFinger");
                     }
+                }
+                else
+                {
+                    Program.NotifyUserScrolledFromRawInput("TouchpadTwoFinger");
                 }
                 return;
             }

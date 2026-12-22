@@ -311,9 +311,10 @@ namespace FluentOsdPro.Touchpad
         {
             if (msg == TouchpadNative.WM_INPUT)
             {
-                if (_enabled)
+                bool touchpadEnabled = _enabled;
+                if (touchpadEnabled || Program.IsPassiveFocusBadgeVisibleFast)
                 {
-                    ProcessRawInput(lParam);
+                    ProcessRawInput(lParam, touchpadEnabled);
                 }
                 else if (_engine.IsDragging)
                 {
@@ -382,7 +383,7 @@ namespace FluentOsdPro.Touchpad
             _rawBufferCapacity = nextCap;
         }
 
-        private static void ProcessRawInput(IntPtr hRawInput)
+        private static void ProcessRawInput(IntPtr hRawInput, bool touchpadEnabled)
         {
             uint size = 0;
             uint headerSize = (uint)Marshal.SizeOf(typeof(TouchpadNative.RAWINPUTHEADER));
@@ -405,7 +406,7 @@ namespace FluentOsdPro.Touchpad
 
             if (header.dwType == TouchpadNative.RIM_TYPEKEYBOARD)
             {
-                if (_awaitingRelayState && size >= headerSize + 16)
+                if (touchpadEnabled && _awaitingRelayState && size >= headerSize + 16)
                 {
                     ushort flags = (ushort)Marshal.ReadInt16(_rawBuffer, (int)headerSize + 2);
                     if ((flags & TouchpadNative.RI_KEY_BREAK) == 0)
@@ -422,16 +423,25 @@ namespace FluentOsdPro.Touchpad
 
             if (header.dwType == TouchpadNative.RIM_TYPEMOUSE)
             {
-                if ((_engine.IsDragging || _liveContactCount > 0) &&
-                    header.hDevice != IntPtr.Zero &&
-                    size >= headerSize + 24)
+                bool checkScroll = Program.IsPassiveFocusBadgeVisibleFast;
+                bool checkTouchpadClick = touchpadEnabled &&
+                                          (_engine.IsDragging || _liveContactCount > 0) &&
+                                          header.hDevice != IntPtr.Zero;
+                if ((checkScroll || checkTouchpadClick) && size >= headerSize + 24)
                 {
                     TouchpadNative.RAWMOUSE mouse = (TouchpadNative.RAWMOUSE)Marshal.PtrToStructure(
                         IntPtr.Add(_rawBuffer, (int)headerSize),
                         typeof(TouchpadNative.RAWMOUSE));
 
                     ushort btnFlags = mouse.usButtonFlags;
-                    if ((btnFlags & (TouchpadNative.RI_MOUSE_LEFT_BUTTON_DOWN |
+                    if (checkScroll &&
+                        (btnFlags & (TouchpadNative.RI_MOUSE_WHEEL | TouchpadNative.RI_MOUSE_HWHEEL)) != 0)
+                    {
+                        Program.NotifyUserScrolledFromRawInput("MouseWheel");
+                    }
+
+                    if (checkTouchpadClick &&
+                        (btnFlags & (TouchpadNative.RI_MOUSE_LEFT_BUTTON_DOWN |
                                      TouchpadNative.RI_MOUSE_LEFT_BUTTON_UP |
                                      TouchpadNative.RI_MOUSE_RIGHT_BUTTON_DOWN |
                                      TouchpadNative.RI_MOUSE_RIGHT_BUTTON_UP)) != 0)
@@ -442,7 +452,7 @@ namespace FluentOsdPro.Touchpad
                 return;
             }
 
-            if (header.dwType != TouchpadNative.RIM_TYPEHID || header.hDevice == IntPtr.Zero)
+            if (!touchpadEnabled || header.dwType != TouchpadNative.RIM_TYPEHID || header.hDevice == IntPtr.Zero)
             {
                 return;
             }

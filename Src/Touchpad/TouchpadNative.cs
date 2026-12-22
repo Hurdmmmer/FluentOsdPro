@@ -55,6 +55,8 @@ namespace FluentOsdPro.Touchpad
         public const ushort RI_MOUSE_LEFT_BUTTON_UP = 0x0002;
         public const ushort RI_MOUSE_RIGHT_BUTTON_DOWN = 0x0004;
         public const ushort RI_MOUSE_RIGHT_BUTTON_UP = 0x0008;
+        public const ushort RI_MOUSE_WHEEL = 0x0400;
+        public const ushort RI_MOUSE_HWHEEL = 0x0800;
 
         private const uint INPUT_MOUSE = 0;
         private const uint MOUSEEVENTF_MOVE = 0x0001;
