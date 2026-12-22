@@ -22,11 +22,15 @@ struct ImeHookSharedState
     LONG SourceKind;         // 1 = ImmCompositionWindow, 2 = ImmCandidateWindow, 3 = LocalCaret
     LONG LastCompStyle;
     LONG LastMsg;
+    LONG LastWParam;
+    LONG ImeActive;          // 1 = active explicit IME position, 0 = invalidated/unbound
     ULONG64 LastSampleTickMs;
     ULONG64 LastImeSampleTickMs;
     volatile LONG TotalEvents;
     volatile LONG ImeEvents;
+    volatile LONG ExplicitPosUpdates;
     volatile LONG ImmCtxNulls;
+    volatile LONG InvalidationGen;
     volatile LONG SampleHits;
 };
 #pragma pack(pop)
@@ -39,7 +43,7 @@ static HINSTANCE g_hInst = NULL;
 static HANDLE g_hMap = NULL;
 static ImeHookSharedState* g_shared = NULL;
 static ULONGLONG g_lastImeSampleTick = 0;
-static ULONGLONG g_lastNonImeSampleTick = 0;
+static ULONGLONG g_lastStateCheckTick = 0;
 
 static ImeHookSharedState* EnsureSharedState()
 {
@@ -80,28 +84,28 @@ static void CloseSharedState()
     }
 }
 
-static bool IsImeMessage(UINT msg)
+static bool IsExplicitImePosPush(UINT msg, WPARAM wParam)
 {
-    return msg == WM_IME_STARTCOMPOSITION ||
-           msg == WM_IME_COMPOSITION ||
-           msg == WM_IME_ENDCOMPOSITION ||
-           msg == WM_IME_SETCONTEXT ||
-           msg == WM_IME_NOTIFY ||
-           msg == WM_IME_CONTROL ||
-           msg == WM_IME_REQUEST;
-}
-
-static bool IsSampleTriggerMessage(UINT msg)
-{
-    if (IsImeMessage(msg))
+    if (msg == WM_IME_NOTIFY)
     {
-        return true;
+        return wParam == IMN_SETCOMPOSITIONWINDOW ||
+               wParam == IMN_SETCANDIDATEPOS;
     }
 
-    return msg == WM_KEYUP ||
-           msg == WM_CHAR ||
+    return msg == WM_IME_STARTCOMPOSITION ||
+           msg == WM_IME_COMPOSITION;
+}
+
+static bool IsImeContextVerifyMessage(UINT msg)
+{
+    return msg == WM_IME_SETCONTEXT ||
            msg == WM_LBUTTONUP ||
            msg == WM_SETFOCUS;
+}
+
+static bool IsRelevantMessage(UINT msg, WPARAM wParam)
+{
+    return IsExplicitImePosPush(msg, wParam) || IsImeContextVerifyMessage(msg);
 }
 
 static bool IsPointReasonableInWindow(int x, int y, const RECT& rootRect)
@@ -121,18 +125,87 @@ static bool IsPointReasonableInWindow(int x, int y, const RECT& rootRect)
     return true;
 }
 
-static void SampleImeCaretInProcess(HWND hwnd, UINT msg)
+static bool ResolveTargetWindow(HWND msgHwnd, HWND* outTargetHwnd, HWND* outRootHwnd, RECT* outRootRect)
 {
-    if (hwnd == NULL || !IsWindow(hwnd))
+    HWND candidate = msgHwnd;
+    if (candidate != NULL && IsWindow(candidate))
+    {
+        HWND root = GetAncestor(candidate, GA_ROOT);
+        if (root == NULL)
+        {
+            root = candidate;
+        }
+        RECT r = { 0, 0, 0, 0 };
+        if (GetWindowRect(root, &r) && (r.right - r.left) >= 80 && (r.bottom - r.top) >= 60)
+        {
+            *outTargetHwnd = candidate;
+            *outRootHwnd = root;
+            *outRootRect = r;
+            return true;
+        }
+    }
+
+    // Windows frequently delivers WM_IME_NOTIFY (IMN_SETCOMPOSITIONWINDOW) to the thread's
+    // hidden 0x0 default "IME" window. Resolve it to the thread's actual focused/active window.
+    HWND focused = GetFocus();
+    if (focused == NULL || !IsWindow(focused))
+    {
+        focused = GetActiveWindow();
+    }
+    if (focused == NULL || !IsWindow(focused))
+    {
+        return false;
+    }
+
+    HWND root = GetAncestor(focused, GA_ROOT);
+    if (root == NULL)
+    {
+        root = focused;
+    }
+    RECT r = { 0, 0, 0, 0 };
+    if (!GetWindowRect(root, &r) || (r.right - r.left) < 80 || (r.bottom - r.top) < 60)
+    {
+        return false;
+    }
+
+    *outTargetHwnd = focused;
+    *outRootHwnd = root;
+    *outRootRect = r;
+    return true;
+}
+
+static void InvalidateSharedCaret(ImeHookSharedState* shared, HWND rootHwnd, UINT msg, WPARAM wParam)
+{
+    InterlockedIncrement(&shared->ImmCtxNulls);
+
+    LONG seq = shared->Seq;
+    InterlockedExchange(&shared->Seq, (seq | 1));
+
+    shared->Version = 2;
+    shared->TargetHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(rootHwnd));
+    shared->SourceKind = 0;
+    shared->ImeActive = 0;
+    shared->LastMsg = static_cast<LONG>(msg);
+    shared->LastWParam = static_cast<LONG>(wParam);
+
+    InterlockedIncrement(&shared->InvalidationGen);
+    InterlockedExchange(&shared->Seq, (seq | 1) + 1);
+}
+
+static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    (void)lParam;
+    if (msgHwnd == NULL || !IsWindow(msgHwnd))
     {
         return;
     }
 
-    bool isIme = IsImeMessage(msg);
+    bool isPosPush = IsExplicitImePosPush(msg, wParam);
     ULONGLONG now = GetTickCount64();
-    if (isIme)
+
+    if (isPosPush)
     {
-        if (msg != WM_IME_STARTCOMPOSITION && (now - g_lastImeSampleTick) < 16)
+        if (msg == WM_IME_COMPOSITION && (now - g_lastImeSampleTick) < 16)
         {
             return;
         }
@@ -140,11 +213,16 @@ static void SampleImeCaretInProcess(HWND hwnd, UINT msg)
     }
     else
     {
-        if ((now - g_lastNonImeSampleTick) < 25)
+        if (msg == WM_IME_SETCONTEXT && wParam == 0)
+        {
+            // Normal window deactivation; do not treat blur as an explicit ImmAssociateContext(NULL).
+            return;
+        }
+        if ((now - g_lastStateCheckTick) < 20)
         {
             return;
         }
-        g_lastNonImeSampleTick = now;
+        g_lastStateCheckTick = now;
     }
 
     ImeHookSharedState* shared = EnsureSharedState();
@@ -154,111 +232,105 @@ static void SampleImeCaretInProcess(HWND hwnd, UINT msg)
     }
 
     InterlockedIncrement(&shared->TotalEvents);
-    if (isIme)
+    if (isPosPush || msg == WM_IME_SETCONTEXT)
     {
         InterlockedIncrement(&shared->ImeEvents);
     }
 
-    HWND rootHwnd = GetAncestor(hwnd, GA_ROOT);
-    if (rootHwnd == NULL)
-    {
-        rootHwnd = hwnd;
-    }
-
+    HWND targetHwnd = NULL;
+    HWND rootHwnd = NULL;
     RECT rootRect = { 0, 0, 0, 0 };
-    if (!GetWindowRect(rootHwnd, &rootRect))
+    if (!ResolveTargetWindow(msgHwnd, &targetHwnd, &rootHwnd, &rootRect))
     {
         return;
     }
 
     int winW = rootRect.right - rootRect.left;
     int winH = rootRect.bottom - rootRect.top;
-    if (winW < 80 || winH < 60)
+
+    HIMC hImc = ImmGetContext(targetHwnd);
+    HWND imcOwner = targetHwnd;
+    if (hImc == NULL && rootHwnd != targetHwnd)
     {
+        hImc = ImmGetContext(rootHwnd);
+        imcOwner = rootHwnd;
+    }
+
+    if (hImc == NULL)
+    {
+        // App explicitly unbound/disabled IME on the focused widget -> invalidate stale caret immediately!
+        InvalidateSharedCaret(shared, rootHwnd, msg, wParam);
         return;
     }
+
+    // For non-push verification messages (WM_LBUTTONUP / WM_SETFOCUS / WM_IME_SETCONTEXT),
+    // we ONLY verified that HIMC wasn't unbound. Never poll stale COMPOSITIONFORM on mouse clicks!
+    if (!isPosPush)
+    {
+        ImmReleaseContext(imcOwner, hImc);
+        return;
+    }
+
+    InterlockedIncrement(&shared->ExplicitPosUpdates);
 
     POINT screenPt = { 0, 0 };
     LONG caretH = 22;
     LONG sourceKind = 0;
     LONG compStyle = 0;
 
-    HIMC hImc = ImmGetContext(hwnd);
-    if (hImc == NULL && rootHwnd != hwnd)
+    COMPOSITIONFORM cf = {};
+    if (ImmGetCompositionWindow(hImc, &cf) && cf.dwStyle != 0)
     {
-        hImc = ImmGetContext(rootHwnd);
-    }
-
-    if (hImc != NULL)
-    {
-        COMPOSITIONFORM cf = {};
-        if (ImmGetCompositionWindow(hImc, &cf) && cf.dwStyle != 0)
+        compStyle = static_cast<LONG>(cf.dwStyle);
+        POINT pt = cf.ptCurrentPos;
+        if (pt.x == 0 && pt.y == 0 && (cf.dwStyle & CFS_RECT))
         {
-            compStyle = static_cast<LONG>(cf.dwStyle);
-            POINT pt = cf.ptCurrentPos;
-            if (pt.x == 0 && pt.y == 0 && (cf.dwStyle & CFS_RECT))
+            pt.x = cf.rcArea.left;
+            pt.y = cf.rcArea.top;
+        }
+        if ((pt.x != 0 || pt.y != 0) && ClientToScreen(targetHwnd, &pt) &&
+            IsPointReasonableInWindow(pt.x, pt.y, rootRect))
+        {
+            screenPt = pt;
+            sourceKind = 1;
+            if ((cf.dwStyle & CFS_RECT) && (cf.rcArea.bottom - cf.rcArea.top) >= 10 &&
+                (cf.rcArea.bottom - cf.rcArea.top) <= 96)
             {
-                pt.x = cf.rcArea.left;
-                pt.y = cf.rcArea.top;
-            }
-            if ((pt.x != 0 || pt.y != 0) && ClientToScreen(hwnd, &pt) &&
-                IsPointReasonableInWindow(pt.x, pt.y, rootRect))
-            {
-                screenPt = pt;
-                sourceKind = 1;
-                if ((cf.dwStyle & CFS_RECT) && (cf.rcArea.bottom - cf.rcArea.top) >= 10 &&
-                    (cf.rcArea.bottom - cf.rcArea.top) <= 96)
-                {
-                    caretH = cf.rcArea.bottom - cf.rcArea.top;
-                }
+                caretH = cf.rcArea.bottom - cf.rcArea.top;
             }
         }
-
-        if (sourceKind == 0)
-        {
-            CANDIDATEFORM cand = {};
-            if (ImmGetCandidateWindow(hImc, 0, &cand) && cand.dwStyle != 0)
-            {
-                compStyle = static_cast<LONG>(cand.dwStyle);
-                POINT pt = cand.ptCurrentPos;
-                if (pt.x == 0 && pt.y == 0 && (cand.dwStyle & CFS_EXCLUDE))
-                {
-                    pt.x = cand.rcArea.left;
-                    pt.y = cand.rcArea.top;
-                }
-                if ((pt.x != 0 || pt.y != 0) && ClientToScreen(hwnd, &pt) &&
-                    IsPointReasonableInWindow(pt.x, pt.y, rootRect))
-                {
-                    screenPt = pt;
-                    sourceKind = 2;
-                    if ((cand.dwStyle & CFS_EXCLUDE) && (cand.rcArea.bottom - cand.rcArea.top) >= 10 &&
-                        (cand.rcArea.bottom - cand.rcArea.top) <= 96)
-                    {
-                        caretH = cand.rcArea.bottom - cand.rcArea.top;
-                    }
-                }
-            }
-        }
-
-        ImmReleaseContext(hwnd, hImc);
-    }
-    else
-    {
-        InterlockedIncrement(&shared->ImmCtxNulls);
     }
 
     if (sourceKind == 0)
     {
-        POINT pt = { 0, 0 };
-        if (GetCaretPos(&pt) && (pt.x != 0 || pt.y != 0) && ClientToScreen(hwnd, &pt) &&
-            IsPointReasonableInWindow(pt.x, pt.y, rootRect))
+        CANDIDATEFORM cand = {};
+        if (ImmGetCandidateWindow(hImc, 0, &cand) && cand.dwStyle != 0)
         {
-            screenPt = pt;
-            sourceKind = 3;
+            compStyle = static_cast<LONG>(cand.dwStyle);
+            POINT pt = cand.ptCurrentPos;
+            if (pt.x == 0 && pt.y == 0 && (cand.dwStyle & CFS_EXCLUDE))
+            {
+                pt.x = cand.rcArea.left;
+                pt.y = cand.rcArea.top;
+            }
+            if ((pt.x != 0 || pt.y != 0) && ClientToScreen(targetHwnd, &pt) &&
+                IsPointReasonableInWindow(pt.x, pt.y, rootRect))
+            {
+                screenPt = pt;
+                sourceKind = 2;
+                if ((cand.dwStyle & CFS_EXCLUDE) && (cand.rcArea.bottom - cand.rcArea.top) >= 10 &&
+                    (cand.rcArea.bottom - cand.rcArea.top) <= 96)
+                {
+                    caretH = cand.rcArea.bottom - cand.rcArea.top;
+                }
+            }
         }
     }
 
+    ImmReleaseContext(imcOwner, hImc);
+
     shared->LastMsg = static_cast<LONG>(msg);
+    shared->LastWParam = static_cast<LONG>(wParam);
     if (compStyle != 0)
     {
         shared->LastCompStyle = compStyle;
@@ -273,9 +345,9 @@ static void SampleImeCaretInProcess(HWND hwnd, UINT msg)
     LONG seq = shared->Seq;
     InterlockedExchange(&shared->Seq, (seq | 1));
 
-    shared->Version = 1;
+    shared->Version = 2;
     shared->TargetHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(rootHwnd));
-    shared->SourceHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(hwnd));
+    shared->SourceHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(targetHwnd));
     shared->ScreenX = screenPt.x;
     shared->ScreenY = screenPt.y;
     shared->CaretHeight = caretH;
@@ -284,11 +356,9 @@ static void SampleImeCaretInProcess(HWND hwnd, UINT msg)
     shared->WinWidth = winW;
     shared->WinHeight = winH;
     shared->SourceKind = sourceKind;
+    shared->ImeActive = 1;
     shared->LastSampleTickMs = now;
-    if (isIme)
-    {
-        shared->LastImeSampleTickMs = now;
-    }
+    shared->LastImeSampleTickMs = now;
 
     InterlockedIncrement(&shared->SampleHits);
     InterlockedExchange(&shared->Seq, (seq | 1) + 1);
@@ -299,9 +369,9 @@ static LRESULT CALLBACK CallWndHookProc(int nCode, WPARAM wParam, LPARAM lParam)
     if (nCode == HC_ACTION && lParam != 0)
     {
         const CWPSTRUCT* cwp = reinterpret_cast<const CWPSTRUCT*>(lParam);
-        if (cwp != NULL && IsSampleTriggerMessage(cwp->message))
+        if (cwp != NULL && IsRelevantMessage(cwp->message, cwp->wParam))
         {
-            SampleImeCaretInProcess(cwp->hwnd, cwp->message);
+            HandleHookMessage(cwp->hwnd, cwp->message, cwp->wParam, cwp->lParam);
         }
     }
     return CallNextHookEx(NULL, nCode, wParam, lParam);
@@ -312,9 +382,9 @@ static LRESULT CALLBACK GetMsgHookProc(int nCode, WPARAM wParam, LPARAM lParam)
     if (nCode == HC_ACTION && wParam == PM_REMOVE && lParam != 0)
     {
         const MSG* m = reinterpret_cast<const MSG*>(lParam);
-        if (m != NULL && IsSampleTriggerMessage(m->message))
+        if (m != NULL && IsRelevantMessage(m->message, m->wParam))
         {
-            SampleImeCaretInProcess(m->hwnd, m->message);
+            HandleHookMessage(m->hwnd, m->message, m->wParam, m->lParam);
         }
     }
     return CallNextHookEx(NULL, nCode, wParam, lParam);

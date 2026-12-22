@@ -592,7 +592,7 @@ namespace FluentOsdPro
         /// confirmed, explicitly locatable text caret or editable input control. Returns false silently
         /// for desktop, non-editable UI, or custom GPU canvas windows without standard caret APIs (e.g. MyGo/Kero).
         /// </summary>
-        public static bool TryComputeExactTextCaretForFocusBadge(IntPtr fg, out ExactCaretAnchor anchor)
+        public static bool TryComputeExactTextCaretForFocusBadge(IntPtr fg, bool isAppSwitch, out ExactCaretAnchor anchor)
         {
             anchor = default;
             if (fg == IntPtr.Zero)
@@ -600,7 +600,7 @@ namespace FluentOsdPro
                 return false;
             }
 
-            if (TryComputeTextCaretPhysicalPoint(fg, out int cx, out int cy, out int ch, out string strategy))
+            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: true, isAppSwitch: isAppSwitch, out int cx, out int cy, out int ch, out string strategy))
             {
                 lock (_caretCacheLock)
                 {
@@ -617,6 +617,42 @@ namespace FluentOsdPro
                 return true;
             }
 
+            return false;
+        }
+
+        /// <summary>
+        /// Lightweight caret-follow poll called ONLY while a passive focus badge is actively visible.
+        /// For standard Win32/MSAA/UIA apps, tracks live caret movement and detects leaving editable controls.
+        /// For auto-hooked custom GPU apps, reads shared memory without expiring on idle pauses.
+        /// </summary>
+        public static bool TryFollowPassiveCaret(IntPtr fg, out ExactCaretAnchor anchor, out bool leftEditableInput)
+        {
+            anchor = default;
+            leftEditableInput = false;
+
+            if (fg == IntPtr.Zero)
+            {
+                leftEditableInput = true;
+                return false;
+            }
+
+            if (ImeHookCaretBridge.IsWindowKnownToNeedHook(fg))
+            {
+                if (ImeHookCaretBridge.TryPollPassiveFollowCaret(fg, out anchor, out bool explicitlyInvalidated))
+                {
+                    return true;
+                }
+                leftEditableInput = explicitlyInvalidated;
+                return false;
+            }
+
+            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: true, isAppSwitch: false, out int cx, out int cy, out int ch, out string strategy))
+            {
+                anchor = new ExactCaretAnchor(fg, cx, cy, ch, strategy);
+                return true;
+            }
+
+            leftEditableInput = true;
             return false;
         }
 
@@ -784,7 +820,7 @@ namespace FluentOsdPro
                         WarmUpWindowTreeSync(fg);
                     }
 
-                    if (TryComputeTextCaretPhysicalPoint(fg, out int cx, out int cy, out int ch, out string strategy))
+                    if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: false, isAppSwitch: false, out int cx, out int cy, out int ch, out string strategy))
                     {
                         lock (_caretCacheLock)
                         {
@@ -841,7 +877,7 @@ namespace FluentOsdPro
                 return true;
             }
 
-            if (TryComputeTextCaretPhysicalPoint(fg, out xPx, out yPx, out heightPx, out string strategy))
+            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: false, isAppSwitch: false, out xPx, out yPx, out heightPx, out string strategy))
             {
                 lock (_caretCacheLock)
                 {
@@ -863,6 +899,8 @@ namespace FluentOsdPro
 
         private static bool TryComputeTextCaretPhysicalPoint(
             IntPtr fg,
+            bool isPassiveFocusBadge,
+            bool isAppSwitch,
             out int xPx,
             out int yPx,
             out int heightPx,
@@ -911,7 +949,7 @@ namespace FluentOsdPro
             // query its live in-process IME hook sample first in 0ms without re-walking an empty UIA tree!
             if (ImeHookCaretBridge.IsWindowKnownToNeedHook(fg))
             {
-                if (ImeHookCaretBridge.EnsureAttachedAndTryGetCaret(fg, out ExactCaretAnchor fastHookAnchor, out string fastDiag))
+                if (ImeHookCaretBridge.EnsureAttachedAndTryGetCaret(fg, !isPassiveFocusBadge, isAppSwitch, out ExactCaretAnchor fastHookAnchor, out string fastDiag))
                 {
                     xPx = fastHookAnchor.XPx;
                     yPx = fastHookAnchor.YPx;
@@ -999,7 +1037,7 @@ namespace FluentOsdPro
             //    (avoiding attaching to browsers/desktop when the user simply clicked a non-editable area).
             if (ShouldAutoAttachImeHookForWindow(fg, fgClassName))
             {
-                if (ImeHookCaretBridge.EnsureAttachedAndTryGetCaret(fg, out ExactCaretAnchor autoHookAnchor, out string autoDiag))
+                if (ImeHookCaretBridge.EnsureAttachedAndTryGetCaret(fg, !isPassiveFocusBadge, isAppSwitch, out ExactCaretAnchor autoHookAnchor, out string autoDiag))
                 {
                     xPx = autoHookAnchor.XPx;
                     yPx = autoHookAnchor.YPx;

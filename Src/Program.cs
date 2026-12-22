@@ -267,6 +267,8 @@ namespace FluentOsdPro
         private static DispatcherTimer _desktopSwitchSafetyTimer;
         private static DispatcherTimer _virtualDesktopWatchdogTimer;
         private static DispatcherTimer _focusCaretBadgeTimer;
+        private static DispatcherTimer _passiveFollowTimer;
+        private static int _passiveFollowInFlight;
 
         private static long _lastTypingKeystrokeTick = -10000L;
         private static IntPtr _lastFocusBadgeFg = IntPtr.Zero;
@@ -1222,6 +1224,115 @@ namespace FluentOsdPro
             _lastFocusBadgeShownTick = MonotonicTickMs();
         }
 
+        public static void StartPassiveCaretFollow()
+        {
+            if (_passiveFollowTimer == null)
+            {
+                _passiveFollowTimer = new DispatcherTimer(DispatcherPriority.Background)
+                {
+                    Interval = TimeSpan.FromMilliseconds(120)
+                };
+                _passiveFollowTimer.Tick += OnPassiveFollowTimerTick;
+            }
+
+            if (!_passiveFollowTimer.IsEnabled)
+            {
+                _passiveFollowTimer.Start();
+            }
+        }
+
+        public static void StopPassiveCaretFollow()
+        {
+            _passiveFollowTimer?.Stop();
+        }
+
+        private static void OnPassiveFollowTimerTick(object sender, EventArgs e)
+        {
+            if (_statusOsdWindow == null ||
+                !_statusOsdWindow.IsPassiveFocusBadgeVisible ||
+                IsInTransientFocusSession ||
+                !AppSettings.Current.ImeFlyoutEnabled ||
+                !AppSettings.Current.FocusCaretBadgeEnabled ||
+                AppSettings.Current.StatusOsdPosition != OsdPosition.FollowCursor)
+            {
+                StopPassiveCaretFollow();
+                return;
+            }
+
+            // Do not jitter while user is actively holding LMB to drag-select text; snap cleanly on release.
+            if (IsKeyPhysicallyDown(VK_LBUTTON))
+            {
+                return;
+            }
+
+            IntPtr fg = GetForegroundWindow();
+            if (fg != _lastFocusBadgeFg || !IsValidExternalWindow(fg) || IsWindowTargetProcess(fg))
+            {
+                _statusOsdWindow.HidePassiveFocusBadgeNow("FollowForegroundChanged");
+                return;
+            }
+
+            if ((MonotonicTickMs() - _lastTypingKeystrokeTick) < 300)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _passiveFollowInFlight, 1, 0) != 0)
+            {
+                return;
+            }
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    bool found = OsdPlacementService.TryFollowPassiveCaret(fg, out ExactCaretAnchor newAnchor, out bool leftEditable);
+                    _uiDispatcher?.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+                    {
+                        if (_statusOsdWindow == null ||
+                            !_statusOsdWindow.IsPassiveFocusBadgeVisible ||
+                            GetForegroundWindow() != fg)
+                        {
+                            return;
+                        }
+
+                        if (leftEditable)
+                        {
+                            _statusOsdWindow.HidePassiveFocusBadgeNow("FollowLeftEditableInput");
+                            if (_wasInEditableInput)
+                            {
+                                _wasInEditableInput = false;
+                                LogInfo("[FocusBadge] Follow detected leave editable input -> state reset (HWND=" + fg + ")");
+                            }
+                            return;
+                        }
+
+                        if (!found)
+                        {
+                            return;
+                        }
+
+                        int dx = Math.Abs(newAnchor.XPx - _lastFocusBadgeCaretX);
+                        int dy = Math.Abs(newAnchor.YPx - _lastFocusBadgeCaretY);
+                        if (dx >= 4 || dy >= 4)
+                        {
+                            _lastFocusBadgeCaretX = newAnchor.XPx;
+                            _lastFocusBadgeCaretY = newAnchor.YPx;
+                            _statusOsdWindow.RepositionPassiveCaretBadge(newAnchor);
+                            LogInfo("[FocusBadge] Followed caret -> (" + newAnchor.XPx + "," + newAnchor.YPx + ") via " + newAnchor.Strategy);
+                        }
+                    }));
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    Volatile.Write(ref _passiveFollowInFlight, 0);
+                }
+            });
+        }
+
         private static void OnFocusCaretBadgeTimerTick(object sender, EventArgs e)
         {
             _focusCaretBadgeTimer?.Stop();
@@ -1269,11 +1380,12 @@ namespace FluentOsdPro
             }
 
             int seq = Interlocked.Increment(ref _focusBadgeProbeSeq);
+            bool isAppSwitch = windowChanged;
             Task.Run(() =>
             {
                 try
                 {
-                    bool found = OsdPlacementService.TryComputeExactTextCaretForFocusBadge(fg, out ExactCaretAnchor anchor);
+                    bool found = OsdPlacementService.TryComputeExactTextCaretForFocusBadge(fg, isAppSwitch, out ExactCaretAnchor anchor);
                     if (seq != Volatile.Read(ref _focusBadgeProbeSeq))
                     {
                         return;
@@ -1301,9 +1413,14 @@ namespace FluentOsdPro
                         if (!found)
                         {
                             // Deterministic Leave-Input state transition:
-                            // When focus moves onto a non-editable control (e.g. Feishu chat list, browser link, tab bar),
-                            // reset _wasInEditableInput and hide any lingering passive caret badge immediately.
+                            // When focus moves onto a non-editable control (e.g. Feishu chat list, browser link, file list),
+                            // reset _wasInEditableInput, invalidate any ImeHook window cache on explicit focus change,
+                            // and hide any lingering passive caret badge immediately.
                             _statusOsdWindow?.HidePassiveFocusBadgeNow("LeftEditableInput");
+                            if (!isAppSwitch && string.Equals(trigger, "EVENT_OBJECT_FOCUS", StringComparison.Ordinal))
+                            {
+                                ImeHookCaretBridge.MarkWindowLeftEditableInput(fg);
+                            }
                             if (_wasInEditableInput)
                             {
                                 _wasInEditableInput = false;

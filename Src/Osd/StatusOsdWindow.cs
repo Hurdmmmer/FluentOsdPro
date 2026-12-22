@@ -670,6 +670,7 @@ namespace FluentOsdPro
         public void ShowCapsLock(bool isOn)
         {
             _isPassiveFocusBadge = false;
+            Program.StopPassiveCaretFollow();
             bool zh = ThemeService.IsSystemChinese();
             string label = isOn
                 ? (zh ? "大写锁定 · 开启" : "Caps Lock · On")
@@ -692,6 +693,7 @@ namespace FluentOsdPro
             }
 
             _isPassiveFocusBadge = false;
+            Program.StopPassiveCaretFollow();
             bool zh = ThemeService.IsSystemChinese();
             ResolveInputMethodVisual(snapshot, zh, out string badgeGlyph, out string labelText, out bool isNativeActive);
 
@@ -773,6 +775,51 @@ namespace FluentOsdPro
             _lastLockedWasCompact = true;
 
             PresentOsdWindow(placement, animate, animStyle, durationOverrideMs: PassiveBadgeMaxIdleMs);
+            Program.StartPassiveCaretFollow();
+        }
+
+        /// <summary>
+        /// Smoothly repositions an already-visible passive caret badge directly to the new text caret
+        /// via native SetWindowPos without re-animating, flickering, or stealing focus.
+        /// </summary>
+        public void RepositionPassiveCaretBadge(ExactCaretAnchor anchor)
+        {
+            if (!_isPassiveFocusBadge || !IsCurrentlyVisible || _pendingFirstFrameReveal || _motionPhase == WindowMotionPhase.Exiting)
+            {
+                return;
+            }
+
+            OsdPlacement newPlacement = OsdPlacementService.CalculateAtExactCaret(
+                _flyoutWidthDip,
+                _flyoutHeightDip,
+                anchor);
+
+            if (Math.Abs(newPlacement.DpiScaleX - _currentDpiX) > 0.01 ||
+                Math.Abs(newPlacement.DpiScaleY - _currentDpiY) > 0.01)
+            {
+                // Cross-monitor DPI transition: update DPI factors cleanly before moving
+                _currentDpiX = newPlacement.DpiScaleX;
+                _currentDpiY = newPlacement.DpiScaleY;
+            }
+
+            if (Math.Abs(newPlacement.Left - _currentLeftDip) < 1.5 &&
+                Math.Abs(newPlacement.FinalTop - _currentTopDip) < 1.5)
+            {
+                return;
+            }
+
+            _activePlacement = newPlacement;
+            _lastLockedFgHwnd = anchor.Hwnd;
+            _lastLockedCaretVersion = OsdPlacementService.CaretInvalidationVersion;
+
+            if (_motionPhase == WindowMotionPhase.Entering)
+            {
+                _currentLeftDip = newPlacement.Left;
+                _motionToTopDip = newPlacement.FinalTop;
+                return;
+            }
+
+            ApplyWindowBounds(newPlacement.Left, newPlacement.FinalTop, ensureShown: false);
         }
 
         /// <summary>
@@ -1950,6 +1997,7 @@ namespace FluentOsdPro
             StopMotionLoop();
             _motionPhase = WindowMotionPhase.Hidden;
             _isPassiveFocusBadge = false;
+            Program.StopPassiveCaretFollow();
             _outerGrid.BeginAnimation(UIElement.OpacityProperty, null);
             _outerGrid.Opacity = 1.0;
             _contentScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);

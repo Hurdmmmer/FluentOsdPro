@@ -19,8 +19,8 @@ namespace FluentOsdPro
         private const uint PageReadWrite = 0x04;
         private const uint FileMapAllAccess = 0x000F001F;
         private const uint SddlRevision1 = 1;
-        private const long ReuseMaxAgeMs = 30000L;
-        private const long LiveMaxAgeMs = 2200L;
+        private const long ReuseMaxAgeMs = 600000L;
+        private const long LiveMaxAgeMs = 1800L;
         private const int MaxWindowSizeDriftPx = 36;
 
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -40,11 +40,15 @@ namespace FluentOsdPro
             public int SourceKind;
             public int LastCompStyle;
             public int LastMsg;
+            public int LastWParam;
+            public int ImeActive;
             public ulong LastSampleTickMs;
             public ulong LastImeSampleTickMs;
             public int TotalEvents;
             public int ImeEvents;
+            public int ExplicitPosUpdates;
             public int ImmCtxNulls;
+            public int InvalidationGen;
             public int SampleHits;
         }
 
@@ -59,6 +63,7 @@ namespace FluentOsdPro
             public int SourceKind;
             public ulong SampleTickMs;
             public ulong ImeSampleTickMs;
+            public bool WasActiveWhenLeft;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -175,6 +180,7 @@ namespace FluentOsdPro
         private static DetachHookDelegate _detachFn;
         private static uint _attachedThreadId;
         private static IntPtr _attachedHwnd = IntPtr.Zero;
+        private static int _lastSeenInvalidationGen;
 
         private static bool IsEligibleForAutoHook(IntPtr hwnd)
         {
@@ -246,8 +252,85 @@ namespace FluentOsdPro
             }
         }
 
+        public static void MarkWindowLeftEditableInput(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            lock (SyncLock)
+            {
+                if (PerWindowCache.Remove(hwnd))
+                {
+                    Program.LogInfo("[ImeHook] Cleared cached caret on LeftEditableInput for HWND=" + hwnd);
+                }
+            }
+        }
+
+        public static bool TryPollPassiveFollowCaret(
+            IntPtr fg,
+            out ExactCaretAnchor anchor,
+            out bool explicitlyInvalidated)
+        {
+            anchor = default;
+            explicitlyInvalidated = false;
+
+            if (fg == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            lock (SyncLock)
+            {
+                if (!_available || _pView == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                ImeHookSharedState snap = IngestSharedStateIntoCacheLocked();
+                if (snap.InvalidationGen > 0 || snap.ImmCtxNulls > 0)
+                {
+                    explicitlyInvalidated = true;
+                    return false;
+                }
+
+                if (!PerWindowCache.TryGetValue(fg, out CachedHookRecord rec) || !rec.WasActiveWhenLeft)
+                {
+                    explicitlyInvalidated = true;
+                    return false;
+                }
+
+                if (!GetWindowRect(fg, out Win32Rect curRect))
+                {
+                    explicitlyInvalidated = true;
+                    return false;
+                }
+
+                int curW = curRect.Right - curRect.Left;
+                int curH = curRect.Bottom - curRect.Top;
+                if (Math.Abs(curW - rec.WinWidth) > MaxWindowSizeDriftPx ||
+                    Math.Abs(curH - rec.WinHeight) > MaxWindowSizeDriftPx)
+                {
+                    explicitlyInvalidated = true;
+                    return false;
+                }
+
+                int xPx = curRect.Left + rec.RelX;
+                int yPx = curRect.Top + rec.RelY;
+                if (xPx < curRect.Left + 4 || xPx > curRect.Right - 4 ||
+                    yPx < curRect.Top + 4 || yPx > curRect.Bottom - 4)
+                {
+                    explicitlyInvalidated = true;
+                    return false;
+                }
+
+                string srcName = rec.SourceKind == 1 ? "ImmComp" : (rec.SourceKind == 2 ? "ImmCand" : "LocalCaret");
+                anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretHeight, "ImeHook_Follow_" + srcName);
+                return true;
+            }
+        }
+
         public static bool EnsureAttachedAndTryGetCaret(
             IntPtr fg,
+            bool allowRecentReuse,
+            bool allowAppSwitchRestore,
             out ExactCaretAnchor anchor,
             out string diagnostic)
         {
@@ -282,7 +365,7 @@ namespace FluentOsdPro
                 AttachLockedIfNeeded(fg);
             }
 
-            return TryGetCaretForWindow(fg, out anchor, out diagnostic);
+            return TryGetCaretForWindow(fg, allowRecentReuse, allowAppSwitchRestore, out anchor, out diagnostic);
         }
 
         public static void Initialize()
@@ -399,6 +482,8 @@ namespace FluentOsdPro
 
         public static bool TryGetCaretForWindow(
             IntPtr fg,
+            bool allowRecentReuse,
+            bool allowAppSwitchRestore,
             out ExactCaretAnchor anchor,
             out string diagnostic)
         {
@@ -427,9 +512,13 @@ namespace FluentOsdPro
 
                 string stats = "ev=" + snap.TotalEvents +
                                ",imeEv=" + snap.ImeEvents +
+                               ",posUpd=" + snap.ExplicitPosUpdates +
                                ",nullCtx=" + snap.ImmCtxNulls +
+                               ",inv=" + snap.InvalidationGen +
+                               ",active=" + snap.ImeActive +
                                ",hits=" + snap.SampleHits +
                                ",lastMsg=0x" + snap.LastMsg.ToString("X") +
+                               ",wParam=0x" + snap.LastWParam.ToString("X") +
                                ",style=0x" + snap.LastCompStyle.ToString("X");
 
                 if (!PerWindowCache.TryGetValue(fg, out CachedHookRecord rec))
@@ -440,10 +529,29 @@ namespace FluentOsdPro
 
                 ulong nowMs = GetTickCount64();
                 long ageMs = nowMs >= rec.SampleTickMs ? (long)(nowMs - rec.SampleTickMs) : 0L;
-                if (ageMs > ReuseMaxAgeMs)
+                bool isLiveExplicit = ageMs <= LiveMaxAgeMs &&
+                                      snap.ImeActive != 0 &&
+                                      snap.SampleHits > 0 &&
+                                      snap.ExplicitPosUpdates > 0;
+                bool isAppSwitchRestore = false;
+
+                if (!isLiveExplicit)
                 {
-                    diagnostic = "expired(age=" + ageMs + "ms," + stats + ")";
-                    return false;
+                    bool canRestoreActiveWindow = rec.WasActiveWhenLeft &&
+                                                  snap.ImmCtxNulls == 0 &&
+                                                  snap.InvalidationGen == 0 &&
+                                                  ageMs <= ReuseMaxAgeMs;
+
+                    if (allowAppSwitchRestore && canRestoreActiveWindow)
+                    {
+                        isAppSwitchRestore = true;
+                    }
+                    else if (!allowRecentReuse || !canRestoreActiveWindow)
+                    {
+                        diagnostic = (allowRecentReuse || allowAppSwitchRestore ? "expiredOrUnbound" : "notLiveExplicit") +
+                                     "(age=" + ageMs + "ms,wasAct=" + (rec.WasActiveWhenLeft ? "1" : "0") + "," + stats + ")";
+                        return false;
+                    }
                 }
 
                 if (!GetWindowRect(fg, out Win32Rect curRect))
@@ -471,7 +579,9 @@ namespace FluentOsdPro
                 }
 
                 string srcName = rec.SourceKind == 1 ? "ImmComp" : (rec.SourceKind == 2 ? "ImmCand" : "LocalCaret");
-                string modeName = ageMs <= LiveMaxAgeMs ? "ImeHook_Live_" + srcName : "ImeHook_ReuseRecent_" + srcName;
+                string modeName = isLiveExplicit
+                    ? "ImeHook_Live_" + srcName
+                    : (isAppSwitchRestore ? "ImeHook_AppSwitchRestore_" + srcName : "ImeHook_ReuseRecent_" + srcName);
                 anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretHeight, modeName);
                 diagnostic = modeName + "(age=" + ageMs + "ms," + stats + ")";
                 return true;
@@ -515,7 +625,9 @@ namespace FluentOsdPro
                 Program.LogInfo("[ImeHook] Detached from HWND=" + _attachedHwnd +
                                 " (TID=" + _attachedThreadId + ", Reason=" + reason +
                                 ", ev=" + snap.TotalEvents + ", imeEv=" + snap.ImeEvents +
-                                ", nullCtx=" + snap.ImmCtxNulls + ", hits=" + snap.SampleHits +
+                                ", posUpd=" + snap.ExplicitPosUpdates +
+                                ", nullCtx=" + snap.ImmCtxNulls + ", inv=" + snap.InvalidationGen +
+                                ", hits=" + snap.SampleHits +
                                 ", lastPos=" + snap.ScreenX + "," + snap.ScreenY + ")");
             }
             catch
@@ -536,7 +648,20 @@ namespace FluentOsdPro
             }
 
             ImeHookSharedState snap = ReadSharedStateStableLocked();
-            if (snap.SampleHits > 0 && snap.TargetHwnd != 0 && snap.SourceKind > 0)
+            if (snap.InvalidationGen != _lastSeenInvalidationGen)
+            {
+                _lastSeenInvalidationGen = snap.InvalidationGen;
+                if (snap.TargetHwnd != 0)
+                {
+                    PerWindowCache.Remove(new IntPtr(unchecked((long)snap.TargetHwnd)));
+                }
+                if (_attachedHwnd != IntPtr.Zero)
+                {
+                    PerWindowCache.Remove(_attachedHwnd);
+                }
+            }
+
+            if (snap.ImeActive != 0 && snap.SampleHits > 0 && snap.TargetHwnd != 0 && snap.SourceKind > 0)
             {
                 IntPtr recHwnd = new IntPtr(unchecked((long)snap.TargetHwnd));
                 PerWindowCache[recHwnd] = new CachedHookRecord
@@ -549,7 +674,8 @@ namespace FluentOsdPro
                     WinHeight = snap.WinHeight,
                     SourceKind = snap.SourceKind,
                     SampleTickMs = snap.LastSampleTickMs,
-                    ImeSampleTickMs = snap.LastImeSampleTickMs
+                    ImeSampleTickMs = snap.LastImeSampleTickMs,
+                    WasActiveWhenLeft = true
                 };
             }
             return snap;
@@ -562,7 +688,8 @@ namespace FluentOsdPro
                 return;
             }
 
-            ImeHookSharedState empty = new ImeHookSharedState { Version = 1 };
+            _lastSeenInvalidationGen = 0;
+            ImeHookSharedState empty = new ImeHookSharedState { Version = 2 };
             Marshal.StructureToPtr(empty, _pView, false);
         }
 
