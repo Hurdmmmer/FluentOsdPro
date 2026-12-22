@@ -1214,6 +1214,80 @@ namespace FluentOsdPro
             _focusCaretBadgeTimer.Start();
         }
 
+        private static string NormalizeWindowTitleForTabSwitch(string rawTitle)
+        {
+            if (string.IsNullOrWhiteSpace(rawTitle))
+            {
+                return string.Empty;
+            }
+
+            string s = rawTitle.Trim();
+
+            // Strip leading unread counters like "(3) ", "(99+) ", "[12] "
+            while (s.Length >= 3 && (s[0] == '(' || s[0] == '['))
+            {
+                char closeChar = s[0] == '(' ? ')' : ']';
+                int closeIdx = s.IndexOf(closeChar, 1);
+                if (closeIdx <= 1 || closeIdx > 6)
+                {
+                    break;
+                }
+
+                bool allCounterChars = true;
+                for (int i = 1; i < closeIdx; i++)
+                {
+                    char c = s[i];
+                    if ((c < '0' || c > '9') && c != '+')
+                    {
+                        allCounterChars = false;
+                        break;
+                    }
+                }
+
+                if (!allCounterChars)
+                {
+                    break;
+                }
+
+                s = s.Substring(closeIdx + 1).TrimStart();
+            }
+
+            // Strip Braille spinner runes (U+2800..U+28FF), dirty '*' markers, and CLI/editor status dots
+            StringBuilder sb = new StringBuilder(s.Length);
+            bool prevSpace = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if ((c >= '\u2800' && c <= '\u28FF') ||
+                    c == '*' ||
+                    c == '\u25CF' || // ●
+                    c == '\u2022' || // •
+                    c == '\u2733' || // ✳
+                    c == '\u2713' || // ✓
+                    c == '\u2714' || // ✔
+                    c == '\u2717' || // ✗
+                    c == '\u23F3')   // ⏳
+                {
+                    continue;
+                }
+
+                if (char.IsWhiteSpace(c))
+                {
+                    if (sb.Length > 0 && !prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                    continue;
+                }
+
+                sb.Append(c);
+                prevSpace = false;
+            }
+
+            return sb.ToString().Trim();
+        }
+
         public static void RecordActiveOsdAnchor(IntPtr fg, ExactCaretAnchor anchor)
         {
             if (fg == IntPtr.Zero)
@@ -1222,7 +1296,7 @@ namespace FluentOsdPro
             }
 
             _lastFocusBadgeFg = fg;
-            _lastFocusBadgeTitle = GetWindowTitleSafe(fg);
+            _lastFocusBadgeTitle = NormalizeWindowTitleForTabSwitch(GetWindowTitleSafe(fg));
             _wasInEditableInput = true;
             _lastFocusBadgeCaretX = anchor.XPx;
             _lastFocusBadgeCaretY = anchor.YPx;
@@ -1400,13 +1474,25 @@ namespace FluentOsdPro
             }
 
             string trigger = _pendingFocusBadgeTrigger;
-            string currentTitle = GetWindowTitleSafe(fg);
+            string currentTitle = NormalizeWindowTitleForTabSwitch(GetWindowTitleSafe(fg));
             bool windowChanged = fg != _lastFocusBadgeFg || _pendingAppSwitchSinceLastShow;
             bool titleChanged = !windowChanged &&
                                 !string.IsNullOrEmpty(currentTitle) &&
                                 !string.Equals(currentTitle, _lastFocusBadgeTitle, StringComparison.Ordinal);
 
             long nowBeforeProbe = MonotonicTickMs();
+            if (!windowChanged &&
+                titleChanged &&
+                string.Equals(trigger, "EVENT_OBJECT_NAMECHANGE_TITLE", StringComparison.Ordinal) &&
+                _wasInEditableInput &&
+                (nowBeforeProbe - _lastTypingKeystrokeTick) < 3000)
+            {
+                // Ignore transient title churn right after typing (e.g. terminal command execution,
+                // browser search submission, IDE save/compile status updates).
+                _lastFocusBadgeTitle = currentTitle;
+                return;
+            }
+
             if (!windowChanged && !titleChanged && _wasInEditableInput && (nowBeforeProbe - _lastTypingKeystrokeTick) < 900)
             {
                 return;
@@ -1464,7 +1550,7 @@ namespace FluentOsdPro
                         }
 
                         long now = MonotonicTickMs();
-                        string liveTitle = GetWindowTitleSafe(fg);
+                        string liveTitle = NormalizeWindowTitleForTabSwitch(GetWindowTitleSafe(fg));
                         bool isNewWindow = fg != _lastFocusBadgeFg || isAppSwitch;
                         bool isNewTabOrFile = !isNewWindow &&
                                               !string.IsNullOrEmpty(liveTitle) &&
@@ -1478,6 +1564,13 @@ namespace FluentOsdPro
                         int dy = Math.Abs(anchor.YPx - _lastFocusBadgeCaretY);
                         bool isDifferentInputBox = string.Equals(trigger, "EVENT_OBJECT_FOCUS", StringComparison.Ordinal) &&
                                                    (dx >= 48 || dy >= 48);
+
+                        if (!isNewWindow && isNewTabOrFile && !isReEnteringInput && !isDifferentInputBox &&
+                            (now - _lastTypingKeystrokeTick) < 3000)
+                        {
+                            _lastFocusBadgeTitle = liveTitle;
+                            return;
+                        }
 
                         if (!isNewWindow && !isNewTabOrFile && !isReEnteringInput && !isDifferentInputBox)
                         {

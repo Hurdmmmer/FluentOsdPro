@@ -58,8 +58,8 @@ namespace FluentOsdPro
         private const double HorizontalChromeDip = 33.0;
         private const double WindowHeightDip = 26.0;
         private const double CompactBadgeSizeDip = 26.0;
-        private const double PassiveBadgeMaxIdleMs = 12000.0;
-        private const long PassiveTypingMinVisibleMs = 450L;
+        private const double PassiveBadgeMaxIdleMs = 4500.0;
+        private const long PassiveTypingMinVisibleMs = 0L;
         private const long ActiveCompactTypingMinVisibleMs = 850L;
         private const long ActiveBannerTypingMinVisibleMs = 600L;
         private const double EnterDurationMs = 130.0;
