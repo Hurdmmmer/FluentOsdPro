@@ -41,11 +41,13 @@ namespace FluentOsdPro
         private const double CanvasMarginDip = 6.0;
         private const double CanvasSizeDip = BadgeVisualSizeDip + (CanvasMarginDip * 2.0); // 38 DIP
 
-        private const double EnterFadeMs = 85.0;
-        private const double EnterScaleMs = 95.0;
-        private const double ExitFadeFastMs = 60.0;
-        private const double ExitFadeTimeoutMs = 75.0;
-        private const double SwitchPulseMs = 95.0;
+        private const double EnterFadeMs = 65.0;
+        private const double EnterScaleMs = 75.0;
+        private const double ExitFadeFastMs = 48.0;
+        private const double ExitFadeTimeoutMs = 60.0;
+        private const double SwitchPulseMs = 80.0;
+        private const double FollowGlideMs = 70.0;
+        private const int GlideIntervalMs = 8;
 
         private const double PassiveBadgeMaxIdleMs = 4500.0;
         private const long PassiveTypingMinVisibleMs = 0L;
@@ -61,6 +63,7 @@ namespace FluentOsdPro
 
         private readonly DispatcherTimer _hideTimer;
         private readonly DispatcherTimer _exitFinalizeTimer;
+        private readonly DispatcherTimer _glideTimer;
         private IntPtr _hwnd = IntPtr.Zero;
         private HwndSource _hwndSource;
         private bool _prewarmed;
@@ -76,6 +79,11 @@ namespace FluentOsdPro
         private double _canvasSizeDip = CanvasSizeDip;
         private double _badgeLeftDip;
         private double _badgeTopDip;
+        private double _glideFromLeftDip;
+        private double _glideFromTopDip;
+        private double _glideToLeftDip;
+        private double _glideToTopDip;
+        private long _glideStartTickMs;
         private OsdPlacement _activePlacement;
         private IntPtr _lastLockedFgHwnd = IntPtr.Zero;
         private long _lastLockedCaretVersion = -1;
@@ -167,6 +175,12 @@ namespace FluentOsdPro
 
             _exitFinalizeTimer = new DispatcherTimer(DispatcherPriority.Render);
             _exitFinalizeTimer.Tick += OnExitFinalizeTick;
+
+            _glideTimer = new DispatcherTimer(DispatcherPriority.Render)
+            {
+                Interval = TimeSpan.FromMilliseconds(GlideIntervalMs)
+            };
+            _glideTimer.Tick += OnGlideTimerTick;
         }
 
         public bool IsCurrentlyVisible =>
@@ -441,6 +455,7 @@ namespace FluentOsdPro
 
             _hideTimer.Stop();
             _exitFinalizeTimer.Stop();
+            _glideTimer.Stop();
             if (_hwndSource != null)
             {
                 _hwndSource.RemoveHook(WindowMessageHook);
@@ -561,6 +576,7 @@ namespace FluentOsdPro
             _shownAtTickMs = Program.MonotonicTickMs();
             _exitFinalizeTimer.Stop();
             _hideTimer.Stop();
+            _glideTimer.Stop();
 
             _iconText.Text = badgeGlyph ?? string.Empty;
             _lockSymbol.Visibility = isLock ? Visibility.Visible : Visibility.Collapsed;
@@ -591,6 +607,8 @@ namespace FluentOsdPro
             bool dpiChanged = Math.Abs(placement.DpiScaleX - _currentDpiX) > 0.01 ||
                               Math.Abs(placement.DpiScaleY - _currentDpiY) > 0.01;
 
+            double prevLeftDip = _badgeLeftDip;
+            double prevTopDip = _badgeTopDip;
             _activePlacement = placement;
             _currentDpiX = placement.DpiScaleX > 0 ? placement.DpiScaleX : 1.0;
             _currentDpiY = placement.DpiScaleY > 0 ? placement.DpiScaleY : 1.0;
@@ -613,8 +631,23 @@ namespace FluentOsdPro
 
             if (wasActivelyVisible && !dpiChanged)
             {
-                // Already visible on same DPI: stay rock-solid in-place and play crisp tactile tile pulse!
-                ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: true);
+                // Already visible on same DPI: if position moved (e.g. NewInputBox), glide smoothly and pulse;
+                // if locked in-place (e.g. Shift toggle), stay rock-solid and play crisp tactile tile pulse!
+                bool posMoved = !reuseLockedPlacement &&
+                                (Math.Abs(placement.Left - prevLeftDip) >= 1.5 ||
+                                 Math.Abs(placement.FinalTop - prevTopDip) >= 1.5);
+                if (animate && posMoved)
+                {
+                    _badgeLeftDip = prevLeftDip;
+                    _badgeTopDip = prevTopDip;
+                    StartSmoothGlide(placement.Left, placement.FinalTop);
+                }
+                else
+                {
+                    _glideToLeftDip = _badgeLeftDip;
+                    _glideToTopDip = _badgeTopDip;
+                    ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: true);
+                }
                 StopRootAnimationsToRest();
                 if (animate)
                 {
@@ -626,23 +659,25 @@ namespace FluentOsdPro
             }
 
             int seq = ++_animSeq;
+            _glideToLeftDip = _badgeLeftDip;
+            _glideToTopDip = _badgeTopDip;
 
             if (wasExiting && !dpiChanged && IsWindowVisible(_hwnd))
             {
                 // Smoothly reverse out of an in-progress exit fade without hiding
                 ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: true);
-                StartFastEntrance(animate);
+                StartFastEntrance(animate, fromCurrentOpacity: true);
                 _phase = BadgePhase.Visible;
                 _hideTimer.Start();
                 return;
             }
 
             // Place window at destination monitor/coordinates while Opacity == 0 so PerMonitorV2 DPI switch
-            // completes completely invisibly, then launch crisp 85ms fade+scale entrance on the next render frame!
+            // completes completely invisibly, then launch crisp 65ms fade+scale entrance on the next render frame!
             ClearRootAnimations();
             _animRoot.Opacity = 0.0;
-            _rootScale.ScaleX = animate ? 0.86 : 1.0;
-            _rootScale.ScaleY = animate ? 0.86 : 1.0;
+            _rootScale.ScaleX = animate ? 0.82 : 1.0;
+            _rootScale.ScaleY = animate ? 0.82 : 1.0;
             _rootTranslate.Y = animate ? 3.0 : 0.0;
 
             ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: true);
@@ -662,7 +697,7 @@ namespace FluentOsdPro
                 // Re-assert exact destination physical bounds after any WM_DPICHANGED
                 ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: false);
                 _phase = BadgePhase.Visible;
-                StartFastEntrance(animate);
+                StartFastEntrance(animate, fromCurrentOpacity: false);
                 _hideTimer.Start();
                 Program.LogInfo("[CaretBadge] Revealed (passive=" + _isPassive + ", dpi=" +
                                 _currentDpiX.ToString("0.00", CultureInfo.InvariantCulture) + ", anim=" + animate + ")");
@@ -681,26 +716,79 @@ namespace FluentOsdPro
                 _visualSizeDip,
                 anchor);
 
-            if (Math.Abs(next.DpiScaleX - _currentDpiX) > 0.01 ||
-                Math.Abs(next.DpiScaleY - _currentDpiY) > 0.01)
+            bool dpiChanged = Math.Abs(next.DpiScaleX - _currentDpiX) > 0.01 ||
+                              Math.Abs(next.DpiScaleY - _currentDpiY) > 0.01;
+            if (dpiChanged)
             {
                 _currentDpiX = next.DpiScaleX > 0 ? next.DpiScaleX : 1.0;
                 _currentDpiY = next.DpiScaleY > 0 ? next.DpiScaleY : 1.0;
             }
 
-            if (Math.Abs(next.Left - _badgeLeftDip) < 1.5 &&
-                Math.Abs(next.FinalTop - _badgeTopDip) < 1.5)
+            double targetLeft = next.Left;
+            double targetTop = next.FinalTop;
+            if (Math.Abs(targetLeft - _glideToLeftDip) < 1.5 &&
+                Math.Abs(targetTop - _glideToTopDip) < 1.5)
             {
                 return;
             }
 
             _activePlacement = next;
-            _badgeLeftDip = next.Left;
-            _badgeTopDip = next.FinalTop;
             _lastLockedFgHwnd = anchor.Hwnd;
             _lastLockedCaretVersion = OsdPlacementService.CaretInvalidationVersion;
 
+            bool animate = AppSettings.Current.StatusOsdAnimationStyle != OsdAnimationStyle.None;
+            if (animate && !dpiChanged)
+            {
+                StartSmoothGlide(targetLeft, targetTop);
+            }
+            else
+            {
+                _glideTimer.Stop();
+                _badgeLeftDip = targetLeft;
+                _badgeTopDip = targetTop;
+                _glideToLeftDip = targetLeft;
+                _glideToTopDip = targetTop;
+                ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: false);
+            }
+        }
+
+        private void StartSmoothGlide(double targetLeftDip, double targetTopDip)
+        {
+            _glideFromLeftDip = _badgeLeftDip;
+            _glideFromTopDip = _badgeTopDip;
+            _glideToLeftDip = targetLeftDip;
+            _glideToTopDip = targetTopDip;
+            _glideStartTickMs = Program.MonotonicTickMs();
+            if (!_glideTimer.IsEnabled)
+            {
+                _glideTimer.Start();
+            }
+        }
+
+        private void OnGlideTimerTick(object sender, EventArgs e)
+        {
+            if (_phase != BadgePhase.Visible)
+            {
+                _glideTimer.Stop();
+                return;
+            }
+
+            double elapsed = Math.Max(0.0, Program.MonotonicTickMs() - _glideStartTickMs);
+            double t = Math.Min(1.0, elapsed / FollowGlideMs);
+            // Smooth CubicEase EaseOut: 1 - (1 - t)^3
+            double inv = 1.0 - t;
+            double eased = 1.0 - (inv * inv * inv);
+
+            _badgeLeftDip = _glideFromLeftDip + ((_glideToLeftDip - _glideFromLeftDip) * eased);
+            _badgeTopDip = _glideFromTopDip + ((_glideToTopDip - _glideFromTopDip) * eased);
             ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: false);
+
+            if (t >= 1.0)
+            {
+                _badgeLeftDip = _glideToLeftDip;
+                _badgeTopDip = _glideToTopDip;
+                _glideTimer.Stop();
+            }
         }
 
         public void HidePassiveNow(string reason)
@@ -758,8 +846,9 @@ namespace FluentOsdPro
             StartFastExit(ExitFadeTimeoutMs);
         }
 
-        private void StartFastEntrance(bool animate)
+        private void StartFastEntrance(bool animate, bool fromCurrentOpacity)
         {
+            double startOpacity = fromCurrentOpacity ? _animRoot.Opacity : 0.0;
             ClearRootAnimations();
             if (!animate)
             {
@@ -770,20 +859,28 @@ namespace FluentOsdPro
                 return;
             }
 
+            _animRoot.Opacity = startOpacity;
+            _rootScale.ScaleX = 0.82;
+            _rootScale.ScaleY = 0.82;
+            _rootTranslate.Y = 3.0;
+
             CubicEase easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
             easeOut.Freeze();
 
-            DoubleAnimation fadeIn = new DoubleAnimation(_animRoot.Opacity, 1.0, TimeSpan.FromMilliseconds(EnterFadeMs))
+            DoubleAnimation fadeIn = new DoubleAnimation(startOpacity, 1.0, TimeSpan.FromMilliseconds(EnterFadeMs))
             {
-                EasingFunction = easeOut
+                EasingFunction = easeOut,
+                FillBehavior = FillBehavior.HoldEnd
             };
-            DoubleAnimation scaleIn = new DoubleAnimation(0.86, 1.0, TimeSpan.FromMilliseconds(EnterScaleMs))
+            DoubleAnimation scaleIn = new DoubleAnimation(0.82, 1.0, TimeSpan.FromMilliseconds(EnterScaleMs))
             {
-                EasingFunction = easeOut
+                EasingFunction = easeOut,
+                FillBehavior = FillBehavior.HoldEnd
             };
             DoubleAnimation liftIn = new DoubleAnimation(3.0, 0.0, TimeSpan.FromMilliseconds(EnterScaleMs))
             {
-                EasingFunction = easeOut
+                EasingFunction = easeOut,
+                FillBehavior = FillBehavior.HoldEnd
             };
 
             _animRoot.BeginAnimation(UIElement.OpacityProperty, fadeIn);
@@ -820,6 +917,7 @@ namespace FluentOsdPro
         private void StartFastExit(double durationMs)
         {
             _hideTimer.Stop();
+            _glideTimer.Stop();
             _animSeq++;
 
             bool animate = AppSettings.Current.StatusOsdAnimationStyle != OsdAnimationStyle.None;
@@ -830,21 +928,33 @@ namespace FluentOsdPro
             }
 
             _phase = BadgePhase.Exiting;
+            double curOpacity = _animRoot.Opacity;
+            double curScale = _rootScale.ScaleX;
+            double curY = _rootTranslate.Y;
+            ClearRootAnimations();
+            _animRoot.Opacity = curOpacity;
+            _rootScale.ScaleX = curScale;
+            _rootScale.ScaleY = curScale;
+            _rootTranslate.Y = curY;
+
             QuadraticEase easeIn = new QuadraticEase { EasingMode = EasingMode.EaseIn };
             easeIn.Freeze();
 
             TimeSpan dur = TimeSpan.FromMilliseconds(durationMs);
-            DoubleAnimation fadeOut = new DoubleAnimation(_animRoot.Opacity, 0.0, dur)
+            DoubleAnimation fadeOut = new DoubleAnimation(curOpacity, 0.0, dur)
             {
-                EasingFunction = easeIn
+                EasingFunction = easeIn,
+                FillBehavior = FillBehavior.HoldEnd
             };
-            DoubleAnimation scaleOut = new DoubleAnimation(_rootScale.ScaleX, 0.90, dur)
+            DoubleAnimation scaleOut = new DoubleAnimation(curScale, 0.88, dur)
             {
-                EasingFunction = easeIn
+                EasingFunction = easeIn,
+                FillBehavior = FillBehavior.HoldEnd
             };
-            DoubleAnimation dropOut = new DoubleAnimation(_rootTranslate.Y, 2.0, dur)
+            DoubleAnimation dropOut = new DoubleAnimation(curY, 2.0, dur)
             {
-                EasingFunction = easeIn
+                EasingFunction = easeIn,
+                FillBehavior = FillBehavior.HoldEnd
             };
 
             _animRoot.BeginAnimation(UIElement.OpacityProperty, fadeOut);
@@ -871,6 +981,7 @@ namespace FluentOsdPro
             _animSeq++;
             _hideTimer.Stop();
             _exitFinalizeTimer.Stop();
+            _glideTimer.Stop();
             _phase = BadgePhase.Hidden;
             _isPassive = false;
             Program.StopPassiveCaretFollow();

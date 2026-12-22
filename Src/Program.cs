@@ -1204,9 +1204,8 @@ namespace FluentOsdPro
                 return;
             }
 
-            // macOS-style click-settle delay: give foreground switches 200ms (and wait for LMB release)
-            // so editors land the caret on the clicked line before we read its coordinates.
-            int delayMs = isForegroundSwitch ? 200 : (isTitleChange ? 150 : 120);
+            // Snappy macOS-style click-settle delay (mouse-up guard handles long clicks separately)
+            int delayMs = isForegroundSwitch ? 90 : (isTitleChange ? 80 : 60);
             _pendingFocusBadgeTrigger = trigger;
             _focusBadgeMouseWaitRetries = 0;
             _focusCaretBadgeTimer.Stop();
@@ -1312,7 +1311,7 @@ namespace FluentOsdPro
             {
                 _passiveFollowTimer = new DispatcherTimer(DispatcherPriority.Background)
                 {
-                    Interval = TimeSpan.FromMilliseconds(120)
+                    Interval = TimeSpan.FromMilliseconds(90)
                 };
                 _passiveFollowTimer.Tick += OnPassiveFollowTimerTick;
             }
