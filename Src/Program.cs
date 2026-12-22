@@ -75,6 +75,8 @@ namespace FluentOsdPro
         private const int PrimaryJapaneseLangId = 0x11;
 
         private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        private const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
+        private const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
         private const uint EVENT_OBJECT_SHOW = 0x8002;
         private const uint EVENT_OBJECT_FOCUS = 0x8005;
         private const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
@@ -240,6 +242,8 @@ namespace FluentOsdPro
 
         private static IntPtr _kbHookId = IntPtr.Zero;
         private static IntPtr _winEventHookFg = IntPtr.Zero;
+        private static IntPtr _winEventHookMoveSize = IntPtr.Zero;
+        private static IntPtr _winEventHookMinimize = IntPtr.Zero;
         private static IntPtr _winEventHookCloak = IntPtr.Zero;
         private static IntPtr _winEventHookShow = IntPtr.Zero;
         private static IntPtr _winEventHookFocus = IntPtr.Zero;
@@ -1298,7 +1302,8 @@ namespace FluentOsdPro
                         {
                             // Deterministic Leave-Input state transition:
                             // When focus moves onto a non-editable control (e.g. Feishu chat list, browser link, tab bar),
-                            // reset _wasInEditableInput so re-entering the next chat box at the exact same pixel triggers cleanly!
+                            // reset _wasInEditableInput and hide any lingering passive caret badge immediately.
+                            _statusOsdWindow?.HidePassiveFocusBadgeNow("LeftEditableInput");
                             if (_wasInEditableInput)
                             {
                                 _wasInEditableInput = false;
@@ -1717,6 +1722,24 @@ namespace FluentOsdPro
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+            _winEventHookMoveSize = SetWinEventHook(
+                EVENT_SYSTEM_MOVESIZESTART,
+                EVENT_SYSTEM_MOVESIZESTART,
+                IntPtr.Zero,
+                _winEventProc,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+            _winEventHookMinimize = SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZESTART,
+                IntPtr.Zero,
+                _winEventProc,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
             _winEventHookCloak = SetWinEventHook(
                 EVENT_OBJECT_CLOAKED,
                 EVENT_OBJECT_UNCLOAKED,
@@ -1910,6 +1933,18 @@ namespace FluentOsdPro
             uint dwEventThread,
             uint dwmsEventTime)
         {
+            if (eventType == EVENT_SYSTEM_MOVESIZESTART)
+            {
+                _statusOsdWindow?.HidePassiveFocusBadgeNow("WindowMoveSizeStart");
+                return;
+            }
+
+            if (eventType == EVENT_SYSTEM_MINIMIZESTART)
+            {
+                _statusOsdWindow?.HidePassiveFocusBadgeNow("WindowMinimizeStart");
+                return;
+            }
+
             if (eventType == EVENT_OBJECT_SHOW)
             {
                 if (idObject == OBJID_CARET)
@@ -2010,6 +2045,7 @@ namespace FluentOsdPro
                 _lastExternalForegroundHwnd = effectiveHwnd;
             }
 
+            _statusOsdWindow?.HidePassiveFocusBadgeNow("ForegroundWindowChanged");
             _imeMonitor?.NotifyForegroundChanged(effectiveHwnd);
             EvaluateForegroundState(effectiveHwnd, "WinEvent_ForegroundChanged");
             ScheduleFocusCaretBadgeProbe("WinEvent_ForegroundChanged");
@@ -2781,6 +2817,18 @@ namespace FluentOsdPro
             {
                 UnhookWinEvent(_winEventHookFg);
                 _winEventHookFg = IntPtr.Zero;
+            }
+
+            if (_winEventHookMoveSize != IntPtr.Zero)
+            {
+                UnhookWinEvent(_winEventHookMoveSize);
+                _winEventHookMoveSize = IntPtr.Zero;
+            }
+
+            if (_winEventHookMinimize != IntPtr.Zero)
+            {
+                UnhookWinEvent(_winEventHookMinimize);
+                _winEventHookMinimize = IntPtr.Zero;
             }
 
             if (_winEventHookCloak != IntPtr.Zero)

@@ -58,8 +58,8 @@ namespace FluentOsdPro
         private const double HorizontalChromeDip = 33.0;
         private const double WindowHeightDip = 26.0;
         private const double CompactBadgeSizeDip = 26.0;
-        private const double CompactBadgeDurationMs = 1400.0;
-        private const long PassiveTypingMinVisibleMs = 550L;
+        private const double PassiveBadgeMaxIdleMs = 12000.0;
+        private const long PassiveTypingMinVisibleMs = 450L;
         private const long ActiveCompactTypingMinVisibleMs = 850L;
         private const long ActiveBannerTypingMinVisibleMs = 600L;
         private const double EnterDurationMs = 130.0;
@@ -772,8 +772,22 @@ namespace FluentOsdPro
             _lastLockedPositionMode = OsdPosition.FollowCursor;
             _lastLockedWasCompact = true;
 
-            double compactDur = Math.Min(CompactBadgeDurationMs, Clamp(AppSettings.Current.OsdDisplayDurationMs, 800, 4000));
-            PresentOsdWindow(placement, animate, animStyle, durationOverrideMs: compactDur);
+            PresentOsdWindow(placement, animate, animStyle, durationOverrideMs: PassiveBadgeMaxIdleMs);
+        }
+
+        /// <summary>
+        /// Immediately hides the passive focus badge when the user leaves the editable input,
+        /// switches windows, drags/resizes, or minimizes the window (never touches active switch OSDs).
+        /// </summary>
+        public void HidePassiveFocusBadgeNow(string reason)
+        {
+            if (!_isPassiveFocusBadge || !IsCurrentlyVisible)
+            {
+                return;
+            }
+
+            Program.LogInfo("[StatusOSD] Passive badge hidden (reason=" + reason + ")");
+            CompleteHide();
         }
 
         /// <summary>
