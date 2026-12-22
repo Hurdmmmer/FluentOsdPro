@@ -216,6 +216,7 @@ namespace FluentOsdPro
 
         private TextBlock _titleText;
         private TranslateTransform _titleMotion;
+        private readonly CaretBadgeWindow _caretBadgeWindow;
         private static StatusOsdWindow _activeInstance;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -238,7 +239,18 @@ namespace FluentOsdPro
             right = 0;
             bottom = 0;
             StatusOsdWindow inst = _activeInstance;
-            if (inst == null || !inst.IsCurrentlyVisible || inst._hwnd == IntPtr.Zero)
+            if (inst == null)
+            {
+                return false;
+            }
+
+            if (inst._caretBadgeWindow != null &&
+                inst._caretBadgeWindow.TryGetVisibleScreenBounds(out left, out top, out right, out bottom))
+            {
+                return true;
+            }
+
+            if (!inst.IsWideCurrentlyVisible || inst._hwnd == IntPtr.Zero)
             {
                 return false;
             }
@@ -258,6 +270,7 @@ namespace FluentOsdPro
         public StatusOsdWindow()
         {
             _activeInstance = this;
+            _caretBadgeWindow = new CaretBadgeWindow();
             Title = "FluentOsdPro_StatusOSD";
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
@@ -293,15 +306,23 @@ namespace FluentOsdPro
             _displayRecoveryTimer.Tick += OnDisplayRecoveryTimerTick;
         }
 
-        public bool IsCurrentlyVisible =>
+        private bool IsWideCurrentlyVisible =>
             _pendingFirstFrameReveal ||
             _motionPhase == WindowMotionPhase.Entering ||
             _motionPhase == WindowMotionPhase.Visible ||
             _motionPhase == WindowMotionPhase.Exiting;
 
-        public bool IsPassiveFocusBadgeVisible => IsCurrentlyVisible && _isPassiveFocusBadge;
+        public bool IsCurrentlyVisible =>
+            IsWideCurrentlyVisible ||
+            (_caretBadgeWindow != null && _caretBadgeWindow.IsCurrentlyVisible);
 
-        public bool IsActiveOsdVisible => IsCurrentlyVisible && !_isPassiveFocusBadge;
+        public bool IsPassiveFocusBadgeVisible =>
+            (_caretBadgeWindow != null && _caretBadgeWindow.IsPassiveFocusBadgeVisible) ||
+            (IsWideCurrentlyVisible && _isPassiveFocusBadge);
+
+        public bool IsActiveOsdVisible =>
+            (_caretBadgeWindow != null && _caretBadgeWindow.IsActiveOsdVisible) ||
+            (IsWideCurrentlyVisible && !_isPassiveFocusBadge);
 
         private void BuildVisualTree()
         {
@@ -639,6 +660,7 @@ namespace FluentOsdPro
                 {
                     ShowWindow(_hwnd, SwHide);
                 }
+                _caretBadgeWindow?.Prewarm();
                 _prewarmed = true;
             }
             catch (Exception ex)
@@ -650,6 +672,13 @@ namespace FluentOsdPro
         public void CloseOsd()
         {
             _allowClose = true;
+            try
+            {
+                _caretBadgeWindow?.ForceClose();
+            }
+            catch
+            {
+            }
             try
             {
                 Close();
@@ -665,6 +694,7 @@ namespace FluentOsdPro
             {
                 ApplyCurrentTheme();
             }
+            _caretBadgeWindow?.RefreshTheme();
         }
 
         public void ShowCapsLock(bool isOn)
@@ -719,63 +749,39 @@ namespace FluentOsdPro
             }
 
             EnsurePrewarmed();
-            TaskbarMicaSync.RefreshIfNeeded();
+            if (IsWideCurrentlyVisible)
+            {
+                CompleteHide();
+            }
 
-            _isPassiveFocusBadge = true;
-            _shownAtTickMs = StopwatchTickMs();
-            ApplyCompactLayoutMode(true);
-
-            OsdAnimationStyle animStyle = AppSettings.Current.StatusOsdAnimationStyle;
-            bool animate = animStyle != OsdAnimationStyle.None;
-            bool wasVisible = IsCurrentlyVisible;
-
-            OsdVisualMode visualMode;
+            bool isLock;
             string badgeGlyph;
             bool isEnabled;
 
             if (capsLockOn && AppSettings.Current.CapsLockFlyoutEnabled)
             {
-                visualMode = OsdVisualMode.CapsLock;
+                isLock = true;
                 badgeGlyph = string.Empty;
                 isEnabled = true;
             }
             else
             {
-                visualMode = OsdVisualMode.InputMethod;
+                isLock = false;
                 ResolveInputMethodVisual(snapshot, ThemeService.IsSystemChinese(), out badgeGlyph, out _, out isEnabled);
             }
-
-            _iconText.Text = badgeGlyph;
-            bool isLock = visualMode == OsdVisualMode.CapsLock;
-            _lockSymbol.Visibility = isLock ? Visibility.Visible : Visibility.Collapsed;
-            _iconText.Visibility = isLock ? Visibility.Collapsed : Visibility.Visible;
-
-            bool forceStyle = !wasVisible || _needsForceRestyle;
-            _needsForceRestyle = false;
-            ApplyCurrentTheme(force: forceStyle, forceResetAccent: forceStyle);
-
-            _lastVisualMode = visualMode;
-            _lastStateEnabled = isEnabled;
-            _lastBadgeGlyph = badgeGlyph;
-            _lastTitleText = string.Empty;
-            _lastDetailText = string.Empty;
-
-            ResetStateAnimations();
-            SetStateBaseValues(visualMode, isEnabled);
-            UpdateCompactBadgeBounds();
-
-            OsdPlacement placement = OsdPlacementService.CalculateAtExactCaret(
-                _flyoutWidthDip,
-                _flyoutHeightDip,
-                anchor);
 
             _lastLockedFgHwnd = anchor.Hwnd;
             _lastLockedCaretVersion = OsdPlacementService.CaretInvalidationVersion;
             _lastLockedPositionMode = OsdPosition.FollowCursor;
             _lastLockedWasCompact = true;
 
-            PresentOsdWindow(placement, animate, animStyle, durationOverrideMs: PassiveBadgeMaxIdleMs);
-            Program.StartPassiveCaretFollow();
+            _caretBadgeWindow.ShowBadge(
+                isPassive: true,
+                isLock: isLock,
+                badgeGlyph: badgeGlyph,
+                isEnabled: isEnabled,
+                anchor: anchor,
+                reuseLockedPlacement: false);
         }
 
         /// <summary>
@@ -784,51 +790,22 @@ namespace FluentOsdPro
         /// </summary>
         public void RepositionPassiveCaretBadge(ExactCaretAnchor anchor)
         {
-            if (!_isPassiveFocusBadge || !IsCurrentlyVisible || _pendingFirstFrameReveal || _motionPhase == WindowMotionPhase.Exiting)
-            {
-                return;
-            }
-
-            OsdPlacement newPlacement = OsdPlacementService.CalculateAtExactCaret(
-                _flyoutWidthDip,
-                _flyoutHeightDip,
-                anchor);
-
-            if (Math.Abs(newPlacement.DpiScaleX - _currentDpiX) > 0.01 ||
-                Math.Abs(newPlacement.DpiScaleY - _currentDpiY) > 0.01)
-            {
-                // Cross-monitor DPI transition: update DPI factors cleanly before moving
-                _currentDpiX = newPlacement.DpiScaleX;
-                _currentDpiY = newPlacement.DpiScaleY;
-            }
-
-            if (Math.Abs(newPlacement.Left - _currentLeftDip) < 1.5 &&
-                Math.Abs(newPlacement.FinalTop - _currentTopDip) < 1.5)
-            {
-                return;
-            }
-
-            _activePlacement = newPlacement;
-            _lastLockedFgHwnd = anchor.Hwnd;
-            _lastLockedCaretVersion = OsdPlacementService.CaretInvalidationVersion;
-
-            if (_motionPhase == WindowMotionPhase.Entering)
-            {
-                _currentLeftDip = newPlacement.Left;
-                _motionToTopDip = newPlacement.FinalTop;
-                return;
-            }
-
-            ApplyWindowBounds(newPlacement.Left, newPlacement.FinalTop, ensureShown: false);
+            _caretBadgeWindow?.RepositionPassiveCaret(anchor);
         }
 
         /// <summary>
-        /// Immediately hides the passive focus badge when the user leaves the editable input,
-        /// switches windows, drags/resizes, or minimizes the window (never touches active switch OSDs).
+        /// Hides the passive focus badge with a crisp fast fade-out when the user leaves the editable input,
+        /// scrolls, switches windows, drags/resizes, or minimizes the window (never touches active switch OSDs).
         /// </summary>
         public void HidePassiveFocusBadgeNow(string reason)
         {
-            if (!_isPassiveFocusBadge || !IsCurrentlyVisible)
+            if (_caretBadgeWindow != null && _caretBadgeWindow.IsPassiveFocusBadgeVisible)
+            {
+                _caretBadgeWindow.HidePassiveNow(reason);
+                return;
+            }
+
+            if (!_isPassiveFocusBadge || !IsWideCurrentlyVisible)
             {
                 return;
             }
@@ -839,13 +816,18 @@ namespace FluentOsdPro
 
         /// <summary>
         /// Dismisses the status OSD cleanly when the user starts typing:
-        /// - Passive focus caret badge: immediately dismisses (0ms).
-        /// - Active switch OSD (compact caret badge or bottom-center full capsule): enforces a 300ms minimum
-        ///   visibility floor so rapid Shift+typing still gives clear visual confirmation before sliding away.
+        /// - Passive focus caret badge: immediately fades out (0ms floor).
+        /// - Active switch OSD (compact caret badge or bottom-center full capsule): enforces minimum visibility floor.
         /// </summary>
         public void HandleUserTypingKeystroke()
         {
-            if (!IsCurrentlyVisible || _motionPhase == WindowMotionPhase.Exiting)
+            if (_caretBadgeWindow != null && _caretBadgeWindow.IsCurrentlyVisible)
+            {
+                _caretBadgeWindow.HandleUserTypingKeystroke();
+                return;
+            }
+
+            if (!IsWideCurrentlyVisible || _motionPhase == WindowMotionPhase.Exiting)
             {
                 return;
             }
@@ -1042,7 +1024,37 @@ namespace FluentOsdPro
                 Program.RecordActiveOsdAnchor(curFg, resolvedCaret);
             }
 
-            ApplyCompactLayoutMode(useCompactCaretBadge);
+            if (useCompactCaretBadge)
+            {
+                if (IsWideCurrentlyVisible)
+                {
+                    CompleteHide();
+                }
+
+                if (!reuseLockedPlacement)
+                {
+                    _lastLockedFgHwnd = curFg;
+                    _lastLockedCaretVersion = curCaretVer;
+                    _lastLockedPositionMode = posMode;
+                    _lastLockedWasCompact = true;
+                }
+
+                Program.LogInfo("[StatusOSD] Present mode=" + visualMode +
+                                " compact=True (CaretBadgeWindow) locked=" + reuseLockedPlacement);
+
+                _caretBadgeWindow.ShowBadge(
+                    isPassive: false,
+                    isLock: visualMode == OsdVisualMode.CapsLock,
+                    badgeGlyph: badgeGlyph,
+                    isEnabled: isEnabled,
+                    anchor: resolvedCaret,
+                    reuseLockedPlacement: reuseLockedPlacement);
+                return;
+            }
+
+            _caretBadgeWindow?.HideImmediate();
+            bool wasWideVisible = IsWideCurrentlyVisible;
+            ApplyCompactLayoutMode(false);
 
             _iconText.Text = badgeGlyph;
             bool isLock = visualMode == OsdVisualMode.CapsLock;
@@ -1053,16 +1065,13 @@ namespace FluentOsdPro
             {
                 Program.LogInfo("[StatusOSD] Applying forced DWM acrylic reset on show (pending display/DWM restyle).");
             }
-            bool forceStyle = !wasVisible || _needsForceRestyle;
+            bool forceStyle = !wasWideVisible || _needsForceRestyle;
             _needsForceRestyle = false;
             ApplyCurrentTheme(force: forceStyle, forceResetAccent: forceStyle);
 
-            AnimateState(visualMode, isEnabled, badgeGlyph, animStyle, animate && wasVisible);
+            AnimateState(visualMode, isEnabled, badgeGlyph, animStyle, animate && wasWideVisible);
             _titleText.Text = title;
-            if (!useCompactCaretBadge)
-            {
-                AnimateLabels(visualMode, title, animStyle, animate && wasVisible);
-            }
+            AnimateLabels(visualMode, title, animStyle, animate && wasWideVisible);
 
             _lastVisualMode = visualMode;
             _lastStateEnabled = isEnabled;
