@@ -233,6 +233,9 @@ namespace FluentOsdPro
         private static extern bool DestroyWindow(IntPtr hWnd);
 
         [DllImport("user32.dll", SetLastError = true)]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
@@ -249,6 +252,9 @@ namespace FluentOsdPro
         private static IntPtr _winEventHookFocus = IntPtr.Zero;
         private static IntPtr _winEventHookNameChange = IntPtr.Zero;
         private static long _lastNativeFlyoutSuppressArmTick = -10000L;
+        private static readonly object _nativeFlyoutLock = new object();
+        private static readonly Dictionary<IntPtr, int> _suppressedWin11FlyoutOriginalExStyles = new Dictionary<IntPtr, int>();
+        private static long _lastWin11FlyoutLogTick = -10000L;
         private static IntPtr _focusParkingHwnd = IntPtr.Zero;
         private static IntPtr _lastForegroundHwnd = IntPtr.Zero;
         private static IntPtr _lastExternalForegroundHwnd = IntPtr.Zero;
@@ -311,6 +317,7 @@ namespace FluentOsdPro
         private static bool _physWinDown;
         private static bool _physCtrlDown;
         private static uint _swallowedAudioSwitchVk;
+        private static uint _swallowedVolumeVk;
         private static bool _hookShiftDown;
         private static bool _hookShiftTapCandidate;
         private static bool _inDesktopSwitchSession;
@@ -1017,6 +1024,11 @@ namespace FluentOsdPro
                 _volumeSessionLogged = false;
                 IntPtr target = _volumeSessionTargetHwnd;
                 _volumeSessionTargetHwnd = IntPtr.Zero;
+
+                if (!_isGuardEnabled)
+                {
+                    return;
+                }
 
                 if (target == IntPtr.Zero || !IsValidExternalWindow(target))
                 {
@@ -2088,17 +2100,106 @@ namespace FluentOsdPro
             }
         }
 
-        private static bool TrySuppressWin11HardwareFlyoutIsland(IntPtr hwnd, string reason)
+        private static bool IsExplorerProcessWindow(IntPtr hwnd)
         {
-            if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsWindowCloaked(hwnd))
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0 || pid == _ownPid)
             {
                 return false;
             }
 
-            // Hardware volume/brightness indicator island has an empty title (unlike "Task Switching" or "ControlCenterWindow")
+            try
+            {
+                using (Process proc = Process.GetProcessById((int)pid))
+                {
+                    return string.Equals(proc.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsTrackedWin11FlyoutHwnd(IntPtr hwnd)
+        {
+            lock (_nativeFlyoutLock)
+            {
+                return _suppressedWin11FlyoutOriginalExStyles.ContainsKey(hwnd);
+            }
+        }
+
+        private static void RestoreSuppressedWin11FlyoutWindow(IntPtr hwnd)
+        {
+            int originalExStyle;
+            lock (_nativeFlyoutLock)
+            {
+                if (!_suppressedWin11FlyoutOriginalExStyles.TryGetValue(hwnd, out originalExStyle))
+                {
+                    return;
+                }
+                _suppressedWin11FlyoutOriginalExStyles.Remove(hwnd);
+            }
+
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+            {
+                return;
+            }
+
+            // 退出或窗口被系统复用于非音量面板时，恢复其透明度与原始扩展样式，避免影响系统其他浮窗
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            if ((originalExStyle & unchecked((int)WS_EX_LAYERED)) == 0)
+            {
+                int currentExStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+                SetWindowLong(hwnd, GWL_EXSTYLE, currentExStyle & ~unchecked((int)WS_EX_LAYERED));
+            }
+        }
+
+        private static void RestoreAllSuppressedWin11FlyoutWindows()
+        {
+            List<IntPtr> hwnds;
+            lock (_nativeFlyoutLock)
+            {
+                if (_suppressedWin11FlyoutOriginalExStyles.Count == 0)
+                {
+                    return;
+                }
+                hwnds = new List<IntPtr>(_suppressedWin11FlyoutOriginalExStyles.Keys);
+            }
+
+            for (int i = 0; i < hwnds.Count; i++)
+            {
+                RestoreSuppressedWin11FlyoutWindow(hwnds[i]);
+            }
+        }
+
+        private static bool TrySuppressWin11HardwareFlyoutIsland(IntPtr hwnd, string reason)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+            {
+                return false;
+            }
+
+            bool alreadyTracked = IsTrackedWin11FlyoutHwnd(hwnd);
+            if (!alreadyTracked && (!IsWindowVisible(hwnd) || IsWindowCloaked(hwnd)))
+            {
+                return false;
+            }
+
+            if (!IsExplorerProcessWindow(hwnd))
+            {
+                return false;
+            }
+
+            // 硬件音量指示器无标题；若已跟踪的句柄出现非空标题则说明被其他系统面板复用，立刻还原
             StringBuilder titleSb = new StringBuilder(64);
             if (GetWindowText(hwnd, titleSb, titleSb.Capacity) > 0 && titleSb.Length > 0)
             {
+                if (alreadyTracked)
+                {
+                    RestoreSuppressedWin11FlyoutWindow(hwnd);
+                }
                 return false;
             }
 
@@ -2111,23 +2212,56 @@ namespace FluentOsdPro
             int w = rect.Right - rect.Left;
             int h = rect.Bottom - rect.Top;
 
-            // Win11 bottom-center volume indicator pill is compact (approx 160..760px wide, 32..300px tall even at 200% DPI)
-            if (w >= 100 && w <= 780 && h >= 28 && h <= 320)
+            // Win11 底部硬件音量条为紧凑胶囊尺寸（即便在 200% DPI 下也落在 100..780 x 28..320 范围内）
+            bool matchesCompactVolumeFlyout = w >= 100 && w <= 780 && h >= 28 && h <= 320;
+            if (!matchesCompactVolumeFlyout)
             {
-                ShowWindowAsync(hwnd, SW_HIDE);
-                SetWindowPos(
-                    hwnd,
-                    IntPtr.Zero,
-                    -32000,
-                    -32000,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOSENDCHANGING);
-                LogInfo("Suppressed Win11 XamlExplorerHostIslandWindow volume flyout (HWND=" + hwnd + ", Size=" + w + "x" + h + ", Reason=" + reason + ")");
-                return true;
+                // 若窗口尺寸超出音量条范围，立即还原透明度，避免误伤复用同一 HWND 的其他 XAML 面板
+                if (alreadyTracked && (w > 780 || h > 320))
+                {
+                    RestoreSuppressedWin11FlyoutWindow(hwnd);
+                }
+                return false;
             }
 
-            return false;
+            // 对已确认的硬件音量浮窗施加持久 WS_EX_LAYERED + Alpha=0，
+            // 这样即便 Explorer 在下一次外部/AVRCP 音量变化时重新 SWP_SHOWWINDOW，也绝不会闪现出可见帧
+            int currentExStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+            lock (_nativeFlyoutLock)
+            {
+                if (!_suppressedWin11FlyoutOriginalExStyles.ContainsKey(hwnd))
+                {
+                    _suppressedWin11FlyoutOriginalExStyles[hwnd] = currentExStyle;
+                }
+            }
+
+            bool layeredOk = true;
+            if ((currentExStyle & unchecked((int)WS_EX_LAYERED)) == 0)
+            {
+                SetWindowLong(hwnd, GWL_EXSTYLE, currentExStyle | unchecked((int)WS_EX_LAYERED));
+            }
+            if (!SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA))
+            {
+                layeredOk = false;
+            }
+
+            ShowWindowAsync(hwnd, SW_HIDE);
+            SetWindowPos(
+                hwnd,
+                IntPtr.Zero,
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOSENDCHANGING);
+
+            long now = MonotonicTickMs();
+            if (!alreadyTracked || !layeredOk || (now - _lastWin11FlyoutLogTick) >= 1500)
+            {
+                _lastWin11FlyoutLogTick = now;
+                LogInfo("Suppressed Win11 XamlExplorerHostIslandWindow volume flyout (HWND=" + hwnd + ", Size=" + w + "x" + h + ", LayeredAlpha0=" + layeredOk + ", Reason=" + reason + ")");
+            }
+            return true;
         }
 
         private static bool IsWithinNativeFlyoutSuppressWindow()
@@ -2139,7 +2273,14 @@ namespace FluentOsdPro
 
         private static void TrySuppressNativeFlyoutOnWinEvent(IntPtr hwnd, string reason)
         {
-            if (hwnd == IntPtr.Zero || !IsWithinNativeFlyoutSuppressWindow())
+            if (hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            // 已跟踪的 Win11 硬件音量指示器句柄不依赖 1200ms 窗口，首帧到达即可立即拦截，避免首击闪现
+            bool trackedWin11Flyout = IsTrackedWin11FlyoutHwnd(hwnd);
+            if (!trackedWin11Flyout && !IsWithinNativeFlyoutSuppressWindow())
             {
                 return;
             }
@@ -2297,11 +2438,8 @@ namespace FluentOsdPro
 
         private static bool ShouldKeyboardHookBeActive()
         {
-            return _isGuardEnabled ||
-                   AppSettings.Current.ThreeFingerDragEnabled ||
-                   AppSettings.Current.CapsLockFlyoutEnabled ||
-                   AppSettings.Current.ImeFlyoutEnabled ||
-                   AppSettings.Current.BoundaryFeedbackStyle != DesktopBoundaryFeedbackStyle.None;
+            // 本地音量 OSD 拦截与 Ctrl+音量键切换输出设备始终需要低级键盘钩子常驻，避免触发系统原生音量条
+            return true;
         }
 
         public static void EnsureKeyboardHookState(string reason)
@@ -2745,15 +2883,27 @@ namespace FluentOsdPro
                     }
                 }
 
-                if (_isGuardEnabled)
+                // 1. 拦截本地音量键 (VK_VOLUME_UP / DOWN / MUTE)，由 Core Audio 接管调音并弹出 Fluent OSD，
+                // 彻底避免放行给 Windows Shell 触发系统原生音量浮窗。
+                // 仅当关闭远程守护且前台正是远程桌面/VDI 窗口时，放行透传给远端会话。
+                if (vkCode == VK_VOLUME_UP || vkCode == VK_VOLUME_DOWN || vkCode == VK_VOLUME_MUTE)
                 {
-                    // 1. Intercept Volume Keys (VK_VOLUME_UP / DOWN / MUTE) -> Local Audio
-                    if (vkCode == VK_VOLUME_UP || vkCode == VK_VOLUME_DOWN || vkCode == VK_VOLUME_MUTE)
+                    IntPtr currentFg = GetForegroundWindow();
+                    bool passThroughToRemote = !_isGuardEnabled && currentFg != IntPtr.Zero && IsWindowTargetProcess(currentFg);
+
+                    if (isUp && _swallowedVolumeVk == vkCode)
+                    {
+                        _swallowedVolumeVk = 0;
+                        return (IntPtr)1;
+                    }
+
+                    if (!passThroughToRemote)
                     {
                         if (isDown)
                         {
-                            IntPtr currentFg = GetForegroundWindow();
-                            if (_volumeSessionTargetHwnd == IntPtr.Zero)
+                            _swallowedVolumeVk = vkCode;
+
+                            if (_isGuardEnabled && _volumeSessionTargetHwnd == IntPtr.Zero)
                             {
                                 _volumeSessionTargetHwnd = IsValidExternalWindow(currentFg)
                                     ? currentFg
@@ -3098,6 +3248,8 @@ namespace FluentOsdPro
                 UnhookWinEvent(_winEventHookNameChange);
                 _winEventHookNameChange = IntPtr.Zero;
             }
+
+            RestoreAllSuppressedWin11FlyoutWindows();
 
             if (_focusParkingHwnd != IntPtr.Zero)
             {
