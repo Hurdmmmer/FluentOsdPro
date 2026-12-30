@@ -1542,6 +1542,7 @@ namespace FluentOsdPro
                 string.Equals(fgClassName, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(fgClassName, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(fgClassName, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "SDL_app", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(fgClassName, "#32768", StringComparison.OrdinalIgnoreCase) ||
                 fgClassName.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
                 fgClassName.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||

@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
@@ -35,10 +36,10 @@ namespace FluentOsdPro
         private const uint SwpNoMove = 0x0002;
         private static readonly IntPtr HwndTopMost = new IntPtr(-1);
 
-        // macOS Sonoma 黄金基准尺寸：20x20 DIP 单层实心/磨砂方块居中于 32x32 DIP 透明画布（四边各留 6 DIP 投影与入场余量）
+        // macOS Sonoma 黄金基准尺寸：20x20 DIP 单层实心方块居中于 38x38 DIP 透明画布（四边各留 9 DIP 柔和底影衰减与入场余量，防止边界裁切产生灰圈）
         public const double BadgeVisualSizeDip = 20.0;
-        private const double CanvasMarginDip = 6.0;
-        private const double CanvasSizeDip = BadgeVisualSizeDip + (CanvasMarginDip * 2.0); // 32 DIP
+        private const double CanvasMarginDip = 9.0;
+        private const double CanvasSizeDip = BadgeVisualSizeDip + (CanvasMarginDip * 2.0); // 38 DIP
 
         private const double EnterFadeMs = 65.0;
         private const double EnterScaleMs = 75.0;
@@ -96,8 +97,8 @@ namespace FluentOsdPro
         private ScaleTransform _surfaceLayoutScale;
         private ScaleTransform _rootScale;
         private TranslateTransform _rootTranslate;
-        private Border _shadowOuter;
-        private Border _shadowInner;
+        private Border _shadowCaster;
+        private DropShadowEffect _dropShadow;
         private Border _cardBorder;
         private Border _iconBadge;
         private ScaleTransform _tileScale;
@@ -247,26 +248,26 @@ namespace FluentOsdPro
             rootTg.Children.Add(_rootTranslate);
             _animRoot.RenderTransform = rootTg;
 
-            // 单层 macOS Sonoma 质感实心/磨砂圆角方块：20 DIP 精致体量 + 1px 高光描边 + 双层柔影
-            _shadowOuter = new Border
+            // 独立无内容投影载体（微缩 0.5 DIP 彻底避免 100%/150% DPI 下与主卡片产生子像素边缘渗色），
+            // 与文字/图标视觉树完全解耦，仅向下投射极轻自然高斯微影，上左右三边零灰圈
+            _dropShadow = new DropShadowEffect
             {
-                Width = BadgeVisualSizeDip + 4.0,
-                Height = BadgeVisualSizeDip + 4.0,
-                CornerRadius = new CornerRadius(7.8),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 1.5, 0, 0),
-                IsHitTestVisible = false
+                Color = Colors.Black,
+                Direction = 270.0,
+                ShadowDepth = 1.2,
+                BlurRadius = 5.5,
+                Opacity = 0.14,
+                RenderingBias = RenderingBias.Quality
             };
 
-            _shadowInner = new Border
+            _shadowCaster = new Border
             {
-                Width = BadgeVisualSizeDip + 2.0,
-                Height = BadgeVisualSizeDip + 2.0,
-                CornerRadius = new CornerRadius(6.8),
+                Width = BadgeVisualSizeDip - 0.5,
+                Height = BadgeVisualSizeDip - 0.5,
+                CornerRadius = new CornerRadius(5.5),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0.8, 0, 0),
+                Effect = _dropShadow,
                 IsHitTestVisible = false
             };
 
@@ -275,7 +276,7 @@ namespace FluentOsdPro
                 Width = BadgeVisualSizeDip,
                 Height = BadgeVisualSizeDip,
                 CornerRadius = new CornerRadius(5.8),
-                BorderThickness = new Thickness(1.0),
+                BorderThickness = new Thickness(0),
                 Padding = new Thickness(0),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -354,8 +355,7 @@ namespace FluentOsdPro
             _iconBadge.Child = badgeInner;
             _cardBorder.Child = _iconBadge;
 
-            _animRoot.Children.Add(_shadowOuter);
-            _animRoot.Children.Add(_shadowInner);
+            _animRoot.Children.Add(_shadowCaster);
             _animRoot.Children.Add(_cardBorder);
             _animRoot.LayoutTransform = _surfaceLayoutScale;
             _hostGrid.Children.Add(_animRoot);
@@ -526,22 +526,22 @@ namespace FluentOsdPro
             Color accentColor = ThemeService.GetAccentColor();
 
             int transparencyPct = Math.Max(0, Math.Min(100, AppSettings.Current.OsdTransparency));
-            byte accentAlpha = (byte)Math.Max(234, Math.Min(255, (int)Math.Round(255.0 - (transparencyPct * 0.18))));
-            byte neutralAlpha = (byte)Math.Max(226, Math.Min(252, (int)Math.Round(252.0 - (transparencyPct * 0.24))));
+            byte accentAlpha = (byte)Math.Max(244, Math.Min(255, (int)Math.Round(255.0 - (transparencyPct * 0.10))));
+            byte neutralAlpha = (byte)Math.Max(236, Math.Min(252, (int)Math.Round(252.0 - (transparencyPct * 0.16))));
 
-            _shadowOuter.Background = CreateFrozenBrush(isLight
-                ? Color.FromArgb(0x14, 0x00, 0x00, 0x00)
-                : Color.FromArgb(0x2E, 0x00, 0x00, 0x00));
-            _shadowInner.Background = CreateFrozenBrush(isLight
-                ? Color.FromArgb(0x20, 0x00, 0x00, 0x00)
-                : Color.FromArgb(0x40, 0x00, 0x00, 0x00));
+            _dropShadow.BlurRadius = isLight ? 5.5 : 7.0;
+            _dropShadow.ShadowDepth = isLight ? 1.2 : 1.5;
+            _dropShadow.Opacity = isLight ? 0.14 : 0.34;
 
             Color glyphContrast = TaskbarMicaSync.IsColorLight(accentColor)
                 ? Color.FromRgb(0x14, 0x14, 0x16)
                 : Color.FromRgb(0xFF, 0xFF, 0xFF);
 
             _activeAccentBrush = CreateFrozenBrush(Color.FromArgb(accentAlpha, accentColor.R, accentColor.G, accentColor.B));
-            _activeBorderBrush = CreateFrozenBrush(Color.FromArgb(isLight ? (byte)0x38 : (byte)0x52, 0xFF, 0xFF, 0xFF));
+            // 浅色强调色卡片彻底取消外溢白描边，杜绝在白底 2K 屏上出现亮缝割裂；暗色保留极淡玻璃高光边
+            _activeBorderBrush = isLight
+                ? Brushes.Transparent
+                : CreateFrozenBrush(Color.FromArgb(0x3D, 0xFF, 0xFF, 0xFF));
             _activeBadgeFgBrush = CreateFrozenBrush(glyphContrast);
 
             // 亮色中性卡片使用微冷雾灰 (#EEF2F7) + 明确边框避免在纯白编辑器上隐身；
@@ -551,8 +551,8 @@ namespace FluentOsdPro
                 : Color.FromRgb(0x3A, 0x40, 0x4B);
             _neutralCardBgBrush = CreateFrozenBrush(Color.FromArgb(neutralAlpha, neutralSurface.R, neutralSurface.G, neutralSurface.B));
             _neutralBorderBrush = CreateFrozenBrush(isLight
-                ? Color.FromArgb(0x3A, 0x00, 0x00, 0x00)
-                : Color.FromArgb(0x4D, 0xFF, 0xFF, 0xFF));
+                ? Color.FromArgb(0x32, 0x00, 0x00, 0x00)
+                : Color.FromArgb(0x45, 0xFF, 0xFF, 0xFF));
             _neutralForegroundBrush = CreateFrozenBrush(isLight
                 ? Color.FromRgb(0x1A, 0x1D, 0x21)
                 : Color.FromRgb(0xFF, 0xFF, 0xFF));
@@ -565,12 +565,16 @@ namespace FluentOsdPro
             _lastStateEnabled = isEnabled;
             _lastIsLock = isLock;
 
+            bool isLight = !ThemeService.IsSystemDarkTheme();
             bool useAccentFill = isLock
                 ? isEnabled
                 : (isEnabled || AppSettings.Current.BadgeColorMode == ImeBadgeColorMode.UnifiedAccent);
 
-            _cardBorder.Background = useAccentFill ? _activeAccentBrush : _neutralCardBgBrush;
+            SolidColorBrush cardBg = useAccentFill ? _activeAccentBrush : _neutralCardBgBrush;
+            _shadowCaster.Background = cardBg;
+            _cardBorder.Background = cardBg;
             _cardBorder.BorderBrush = useAccentFill ? _activeBorderBrush : _neutralBorderBrush;
+            _cardBorder.BorderThickness = (useAccentFill && isLight) ? new Thickness(0) : new Thickness(1.0);
             SolidColorBrush fg = useAccentFill ? _activeBadgeFgBrush : _neutralForegroundBrush;
 
             if (isLock)

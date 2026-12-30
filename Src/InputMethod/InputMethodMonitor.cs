@@ -330,19 +330,19 @@ namespace FluentOsdPro
 
             long nowTick = Program.MonotonicTickMs();
 
-            // When the user actively switches keyboard layouts from a non-Chinese layout (e.g. 0x0409 English)
-            // to the Chinese IME (0x0804), automatically ensure Chinese native conversion mode is active.
+            // 仅当用户主动从非中文布局切至中文输入法 (0x0804) 时尝试激活中文转换态，且以实际回读结果为准，绝不乐观伪造快照
             if (_tracker.IsUserSwitchFromNonChineseToChineseLayout(snapshot, nowTick) &&
                 snapshot.ConversionMode != InputConversionModeKind.ChineseMode)
             {
                 ForceChineseNativeModeForWindow(snapshot.WindowHandle);
-                snapshot = new InputMethodSnapshot(
-                    snapshot.WindowHandle,
-                    snapshot.LangId,
-                    InputLanguageFamily.Chinese,
-                    InputConversionModeKind.ChineseMode);
-                Program.LogInfo("[IME] Auto-switched Chinese IME to Native (ChineseMode) on layout switch (HWND=" +
-                                snapshot.WindowHandle + ", LangId=0x" + snapshot.LangId.ToString("X4") + ")");
+                InputMethodSnapshot verified = CaptureForegroundSnapshot();
+                if (verified != null && verified.WindowHandle == snapshot.WindowHandle && verified.Known)
+                {
+                    snapshot = verified;
+                }
+                Program.LogInfo("[IME] Requested Chinese Native mode on layout switch -> verified=" +
+                                snapshot.LanguageFamily + "/" + snapshot.ConversionMode +
+                                " (HWND=" + snapshot.WindowHandle + ", LangId=0x" + snapshot.LangId.ToString("X4") + ")");
             }
 
             InputMethodSnapshot changed = _tracker.Observe(snapshot, nowTick, forceEmit);
@@ -470,9 +470,10 @@ namespace FluentOsdPro
                     return InputConversionModeKind.EnglishMode;
                 }
 
+                // 当 IMC_GETCONVERSIONMODE 查询超时或失败时返回 Unknown，避免在英文子模式下盲目兜底误报成「拼」
                 if (!hasConversionMode)
                 {
-                    return InputConversionModeKind.ChineseMode;
+                    return InputConversionModeKind.Unknown;
                 }
 
                 return (conversionMode & ImeCmodeNative) != 0

@@ -19,9 +19,11 @@ namespace FluentOsdPro
         private const uint PageReadWrite = 0x04;
         private const uint FileMapAllAccess = 0x000F001F;
         private const uint SddlRevision1 = 1;
-        private const long ReuseMaxAgeMs = 600000L;
+        private const long ReuseMaxAgeMs = 45000L;
         private const long LiveMaxAgeMs = 1800L;
         private const int MaxWindowSizeDriftPx = 36;
+        private const int EmptyAttachStrikeLimit = 3;
+        private const ulong EmptyAttachCooldownMs = 300000UL;
 
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         private struct ImeHookSharedState
@@ -160,6 +162,8 @@ namespace FluentOsdPro
         private static readonly object SyncLock = new object();
         private static readonly Dictionary<IntPtr, CachedHookRecord> PerWindowCache = new Dictionary<IntPtr, CachedHookRecord>();
         private static readonly HashSet<IntPtr> AutoHookedWindows = new HashSet<IntPtr>();
+        private static readonly Dictionary<IntPtr, int> EmptyAttachStrikesByHwnd = new Dictionary<IntPtr, int>();
+        private static readonly Dictionary<IntPtr, ulong> HookCooldownUntilByHwnd = new Dictionary<IntPtr, ulong>();
         private static readonly HashSet<string> ExcludedProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "explorer",
@@ -172,6 +176,11 @@ namespace FluentOsdPro
             "ApplicationFrameHost",
             "FluentOsdPro",
             "GameViewer",
+            "nightjar",
+            "Moonlight",
+            "Rubylight",
+            "Sunshine",
+            "mstsc",
             "uSmartView",
             "uSmartView_VDI_Client",
             "uSmartView_vdi_mc",
@@ -227,11 +236,50 @@ namespace FluentOsdPro
             {
                 AutoHookedWindows.RemoveWhere(h => h == IntPtr.Zero || !IsWindow(h));
             }
+
+            if (EmptyAttachStrikesByHwnd.Count > 0)
+            {
+                List<IntPtr> deadStrikes = null;
+                foreach (IntPtr h in EmptyAttachStrikesByHwnd.Keys)
+                {
+                    if (h == IntPtr.Zero || !IsWindow(h))
+                    {
+                        if (deadStrikes == null) deadStrikes = new List<IntPtr>();
+                        deadStrikes.Add(h);
+                    }
+                }
+                if (deadStrikes != null)
+                {
+                    for (int i = 0; i < deadStrikes.Count; i++) EmptyAttachStrikesByHwnd.Remove(deadStrikes[i]);
+                }
+            }
+
+            if (HookCooldownUntilByHwnd.Count > 0)
+            {
+                List<IntPtr> expiredCool = null;
+                foreach (KeyValuePair<IntPtr, ulong> kv in HookCooldownUntilByHwnd)
+                {
+                    if (kv.Key == IntPtr.Zero || !IsWindow(kv.Key) || now >= kv.Value)
+                    {
+                        if (expiredCool == null) expiredCool = new List<IntPtr>();
+                        expiredCool.Add(kv.Key);
+                    }
+                }
+                if (expiredCool != null)
+                {
+                    for (int i = 0; i < expiredCool.Count; i++) HookCooldownUntilByHwnd.Remove(expiredCool[i]);
+                }
+            }
         }
 
         private static bool IsEligibleForAutoHook(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+            {
+                return false;
+            }
+
+            if (HookCooldownUntilByHwnd.TryGetValue(hwnd, out ulong cooldownUntil) && GetTickCount64() < cooldownUntil)
             {
                 return false;
             }
@@ -254,6 +302,7 @@ namespace FluentOsdPro
                         string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(cls, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(cls, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "SDL_app", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(cls, "#32768", StringComparison.OrdinalIgnoreCase) ||
                         cls.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
                         cls.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -324,7 +373,13 @@ namespace FluentOsdPro
             if (hwnd == IntPtr.Zero) return;
             lock (SyncLock)
             {
-                if (PerWindowCache.Remove(hwnd))
+                bool removed = PerWindowCache.Remove(hwnd);
+                // 同步清空当前共享内存残留采样，彻底杜绝 DetachLocked 切窗时将已作废坐标回灌复活（防文件夹/非输入区幽灵误弹）
+                if (_attachedHwnd == hwnd && _pView != IntPtr.Zero)
+                {
+                    ClearSharedCountersLocked();
+                }
+                if (removed)
                 {
                     Program.LogInfo("[ImeHook] Cleared cached caret on LeftEditableInput for HWND=" + hwnd);
                 }
@@ -593,6 +648,13 @@ namespace FluentOsdPro
                                ",wParam=0x" + snap.LastWParam.ToString("X") +
                                ",style=0x" + snap.LastCompStyle.ToString("X");
 
+                if (snap.ImeActive == 0 && (snap.InvalidationGen > 0 || snap.ImmCtxNulls > 0))
+                {
+                    PerWindowCache.Remove(fg);
+                    diagnostic = "invalidated(" + stats + ")";
+                    return false;
+                }
+
                 if (!PerWindowCache.TryGetValue(fg, out CachedHookRecord rec))
                 {
                     diagnostic = "noSampleYet(" + stats + ")";
@@ -702,10 +764,36 @@ namespace FluentOsdPro
 
         private static void DetachLocked(string reason)
         {
+            IntPtr prevHwnd = _attachedHwnd;
             try
             {
                 ImeHookSharedState snap = _pView != IntPtr.Zero ? IngestSharedStateIntoCacheLocked() : default;
                 _detachFn?.Invoke();
+
+                // 连续多次挂载均无任何有效采样时自动熔断冷却，避免对无光标自绘/串流窗反复挂卸导致句柄累积
+                if (prevHwnd != IntPtr.Zero && string.Equals(reason, "ForegroundLeftAutoHookTarget", StringComparison.Ordinal))
+                {
+                    if (snap.SampleHits > 0)
+                    {
+                        EmptyAttachStrikesByHwnd.Remove(prevHwnd);
+                    }
+                    else if (!PerWindowCache.ContainsKey(prevHwnd))
+                    {
+                        int strikes = EmptyAttachStrikesByHwnd.TryGetValue(prevHwnd, out int cur) ? (cur + 1) : 1;
+                        if (strikes >= EmptyAttachStrikeLimit)
+                        {
+                            EmptyAttachStrikesByHwnd.Remove(prevHwnd);
+                            AutoHookedWindows.Remove(prevHwnd);
+                            HookCooldownUntilByHwnd[prevHwnd] = GetTickCount64() + EmptyAttachCooldownMs;
+                            Program.LogInfo("[ImeHook] Cooldown armed (5m) for zero-sample HWND=" + prevHwnd);
+                        }
+                        else
+                        {
+                            EmptyAttachStrikesByHwnd[prevHwnd] = strikes;
+                        }
+                    }
+                }
+
                 Program.LogInfo("[ImeHook] Detached from HWND=" + _attachedHwnd +
                                 " (TID=" + _attachedThreadId + ", Reason=" + reason +
                                 ", ev=" + snap.TotalEvents + ", imeEv=" + snap.ImeEvents +
