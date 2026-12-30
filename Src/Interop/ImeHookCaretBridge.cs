@@ -893,6 +893,7 @@ namespace FluentOsdPro
                 case 2: return "ImmCand";
                 case 4: return "TsfGetTextExt";
                 case 5: return "ImrQueryCharPos";
+                case 6: return "ImmDirect";
                 default: return "LocalCaret";
             }
         }
@@ -941,10 +942,11 @@ namespace FluentOsdPro
                 ImeHookSharedState snap = _pView != IntPtr.Zero ? IngestSharedStateIntoCacheLocked() : default;
                 _detachFn?.Invoke();
 
-                // 连续多次挂载均无任何有效采样时自动熔断冷却，避免对无光标自绘窗反复挂卸
+                // 仅对完全无任何 IME/IMR/TSF 协议信号且零采样的纯自绘/游戏窗启动 5 分钟冷却，避免误封具备 HIMC/IMR 的编辑宿主
                 if (prevHwnd != IntPtr.Zero && string.Equals(reason, "ForegroundLeftAutoHookTarget", StringComparison.Ordinal))
                 {
-                    if (snap.SampleHits > 0)
+                    bool hasLiveImeProtocol = (snap.ProtocolFlags & 0x381) != 0 || snap.ImeEvents > 0;
+                    if (snap.SampleHits > 0 || hasLiveImeProtocol)
                     {
                         EmptyAttachStrikesByHwnd.Remove(prevHwnd);
                     }

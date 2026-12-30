@@ -68,6 +68,7 @@ namespace FluentOsdPro
         private const int UiaTextPatternId = 10014;
         private const int UiaTextPattern2Id = 10024;
         private const int UiaBoundingRectanglePropertyId = 30001;
+        private const int UiaProcessIdPropertyId = 30002;
         private const int UiaControlTypePropertyId = 30003;
         private const int UiaHasKeyboardFocusPropertyId = 30008;
         private const int UiaIsPasswordPropertyId = 30019;
@@ -107,6 +108,7 @@ namespace FluentOsdPro
         private static long _lastWinEventCaretTick = -10000L;
         private static readonly Dictionary<IntPtr, long> _lastWarmupTickByHwnd = new Dictionary<IntPtr, long>();
         private static readonly HashSet<IntPtr> _uiaPreferredWindows = new HashSet<IntPtr>();
+        private static readonly HashSet<IntPtr> _uiaControlTypeAwareWindows = new HashSet<IntPtr>();
         private static readonly uint OwnProcessId = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         private static readonly object _caretCacheLock = new object();
 
@@ -811,6 +813,14 @@ namespace FluentOsdPro
 
             if (ImeHookCaretBridge.IsWindowKnownToNeedHook(fg))
             {
+                if (TryCheckUiaFocusExplicitlyBlocked(fg, timeoutMs: 40, out int blockedFollowCt, out bool blockedFollowPwd))
+                {
+                    _passiveLeaveMissStreak = 0;
+                    ImeHookCaretBridge.MarkWindowLeftEditableInput(fg);
+                    leftEditableInput = true;
+                    return false;
+                }
+
                 if (ImeHookCaretBridge.TryPollPassiveFollowCaret(fg, out anchor, out bool explicitlyInvalidated))
                 {
                     _passiveLeaveMissStreak = 0;
@@ -1071,6 +1081,7 @@ namespace FluentOsdPro
                         {
                             ComCacheRequestAddPropertyDelegate addProp = GetVtableDelegate<ComCacheRequestAddPropertyDelegate>(cacheReq, 3);
                             ComCacheRequestAddPatternDelegate addPat = GetVtableDelegate<ComCacheRequestAddPatternDelegate>(cacheReq, 4);
+                            addProp(cacheReq, UiaProcessIdPropertyId);
                             addProp(cacheReq, UiaControlTypePropertyId);
                             addProp(cacheReq, UiaHasKeyboardFocusPropertyId);
                             addProp(cacheReq, UiaIsPasswordPropertyId);
@@ -1153,6 +1164,115 @@ namespace FluentOsdPro
                     _uiaPreferredWindows.Remove(fg);
                 }
             }
+        }
+
+        private static bool IsWindowUiaControlTypeAware(IntPtr fg)
+        {
+            lock (_caretCacheLock)
+            {
+                return _uiaControlTypeAwareWindows.Contains(fg);
+            }
+        }
+
+        private static void MarkWindowUiaControlTypeAware(IntPtr fg)
+        {
+            if (fg == IntPtr.Zero) return;
+            lock (_caretCacheLock)
+            {
+                if (_uiaControlTypeAwareWindows.Count > 96)
+                {
+                    _uiaControlTypeAwareWindows.RemoveWhere(h => h == IntPtr.Zero || !IsWindow(h));
+                }
+                _uiaControlTypeAwareWindows.Add(fg);
+            }
+        }
+
+        /// <summary>
+        /// 单次轻量 IPC 检查当前前台窗口的 UIA 焦点元素是否明确为密码框或非可编辑控件（如 ListItem/TreeItem/Button），
+        /// 防止带键入搜索功能的列表控件（如 Arke 文件列表）穿透触发 ImeHook 光标误弹。
+        /// </summary>
+        private static bool TryCheckUiaFocusExplicitlyBlocked(IntPtr fg, int timeoutMs, out int blockedControlTypeId, out bool isPassword)
+        {
+            blockedControlTypeId = 0;
+            isPassword = false;
+            if (fg == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            GetWindowThreadProcessId(fg, out uint fgPid);
+            if (fgPid == 0)
+            {
+                return false;
+            }
+
+            int resCt = 0;
+            bool resPwd = false;
+            bool blocked = RunOnPersistentUiaWorker((uia, cacheReq) =>
+            {
+                IntPtr focusedEle = IntPtr.Zero;
+                try
+                {
+                    bool usedCache = false;
+                    if (cacheReq != IntPtr.Zero)
+                    {
+                        ComGetFocusedElementBuildCacheDelegate getFocusedCached = GetVtableDelegate<ComGetFocusedElementBuildCacheDelegate>(uia, 12);
+                        if (getFocusedCached(uia, cacheReq, out focusedEle) == 0 && focusedEle != IntPtr.Zero)
+                        {
+                            usedCache = true;
+                        }
+                    }
+
+                    if (focusedEle == IntPtr.Zero)
+                    {
+                        ComGetFocusedElementDelegate getFocused = GetVtableDelegate<ComGetFocusedElementDelegate>(uia, 8);
+                        getFocused(uia, out focusedEle);
+                    }
+
+                    if (focusedEle == IntPtr.Zero)
+                    {
+                        return false;
+                    }
+
+                    // 校验焦点元素归属当前前台进程，避免窗口切换过渡瞬间误读上一窗口元素
+                    ComGetCurrentControlTypeDelegate getPid = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(focusedEle, usedCache ? 52 : 20);
+                    if (getPid(focusedEle, out int elePid) != 0 || (uint)elePid != fgPid)
+                    {
+                        return false;
+                    }
+
+                    ComGetCurrentBoolPropertyDelegate getIsPwd = GetVtableDelegate<ComGetCurrentBoolPropertyDelegate>(focusedEle, usedCache ? 67 : 35);
+                    if (getIsPwd(focusedEle, out int isPwdVal) == 0 && isPwdVal != 0)
+                    {
+                        resPwd = true;
+                        return true;
+                    }
+
+                    ComGetCurrentControlTypeDelegate getControlType = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(focusedEle, usedCache ? 53 : 21);
+                    if (getControlType(focusedEle, out int ctId) == 0)
+                    {
+                        if (IsNonEditableUiaControlType(ctId))
+                        {
+                            resCt = ctId;
+                            return true;
+                        }
+                    }
+
+                    return false;
+                }
+                catch
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (focusedEle != IntPtr.Zero) Marshal.Release(focusedEle);
+                }
+            }, timeoutMs);
+
+            blockedControlTypeId = resCt;
+            isPassword = resPwd;
+            return blocked;
         }
 
         private static bool ShouldWarmUpHwnd(IntPtr hwnd)
@@ -1489,10 +1609,17 @@ namespace FluentOsdPro
             List<IntPtr> childRenderWindows = CollectRelevantChildWindows(fg);
             string fgClassName = GetWindowClassNameSafe(fg);
 
-            // Fast path: if this window was already identified as lacking standard caret APIs,
-            // query its live in-process IME hook sample first in 0ms without re-walking an empty UIA tree!
+            // 快速通道：已知走进程内钩子的窗口先校验其 UIA 焦点是否已明确落在非编辑控件（如文件列表项/树节点/按钮），
+            // 防止带键入搜索能力的列表控件误触发 ImeHook；确认可编辑后 0ms 直查钩子采样
             if (ImeHookCaretBridge.IsWindowKnownToNeedHook(fg))
             {
+                if (TryCheckUiaFocusExplicitlyBlocked(fg, timeoutMs: isPassiveFocusBadge ? 65 : 40, out int blockedFastCt, out bool blockedFastPwd))
+                {
+                    ImeHookCaretBridge.MarkWindowLeftEditableInput(fg);
+                    Program.LogInfo("[OSD-Caret] UIA non-editable focus (ct=" + blockedFastCt + ",pwd=" + (blockedFastPwd ? "1" : "0") + ") blocked ImeHook for HWND=" + fg + " (" + fgClassName + ")");
+                    return false;
+                }
+
                 if (ImeHookCaretBridge.EnsureAttachedAndTryGetCaret(fg, !isPassiveFocusBadge, isAppSwitch, out ExactCaretAnchor fastHookAnchor, out string fastDiag))
                 {
                     xPx = fastHookAnchor.XPx;
@@ -1513,12 +1640,16 @@ namespace FluentOsdPro
             bool preferUiaFirst = IsWindowUiaPreferred(fg);
             if (preferUiaFirst)
             {
-                if (TryGetNativeUiaCaretViaWorker(focusHwnd, fg, childRenderWindows, fgRect, uiaTimeoutMs, out xPx, out yPx, out heightPx, out strategy, out bool uiaIsPassword))
+                if (TryGetNativeUiaCaretViaWorker(focusHwnd, fg, childRenderWindows, fgRect, uiaTimeoutMs, out xPx, out yPx, out heightPx, out strategy, out bool uiaIsPassword, out bool uiaNonEditable, out int uiaBlockedCt))
                 {
                     return true;
                 }
-                if (uiaIsPassword)
+                if (uiaIsPassword || uiaNonEditable)
                 {
+                    if (uiaNonEditable)
+                    {
+                        MarkWindowUiaControlTypeAware(fg);
+                    }
                     return false;
                 }
             }
@@ -1546,16 +1677,21 @@ namespace FluentOsdPro
                 }
             }
 
-            // 3. 常驻单例 MTA 原生 CUIAutomation8 (GetFocusedElementBuildCache 单次 IPC 批量抓取属性与 Pattern + 密码框静默)
+            // 3. 常驻单例 MTA 原生 CUIAutomation8 (GetFocusedElementBuildCache 单次 IPC 批量抓取属性与 Pattern + 密码框与非编辑控件门禁)
             if (!preferUiaFirst)
             {
-                if (TryGetNativeUiaCaretViaWorker(focusHwnd, fg, childRenderWindows, fgRect, uiaTimeoutMs, out xPx, out yPx, out heightPx, out strategy, out bool uiaIsPassword))
+                if (TryGetNativeUiaCaretViaWorker(focusHwnd, fg, childRenderWindows, fgRect, uiaTimeoutMs, out xPx, out yPx, out heightPx, out strategy, out bool uiaIsPassword, out bool uiaNonEditable, out int uiaBlockedCt))
                 {
                     MarkWindowUiaPreferred(fg, true);
                     return true;
                 }
-                if (uiaIsPassword)
+                if (uiaIsPassword || uiaNonEditable)
                 {
+                    if (uiaNonEditable)
+                    {
+                        MarkWindowUiaControlTypeAware(fg);
+                        Program.LogInfo("[OSD-Caret] UIA non-editable focus (ct=" + uiaBlockedCt + ") blocked ImeHook fallback for HWND=" + fg + " (" + fgClassName + ")");
+                    }
                     return false;
                 }
             }
@@ -1863,11 +1999,15 @@ namespace FluentOsdPro
             out int yPx,
             out int heightPx,
             out string strategy,
-            out bool isPasswordField)
+            out bool isPasswordField,
+            out bool isExplicitlyNonEditable,
+            out int blockedControlTypeId)
         {
             int resX = 0, resY = 0, resH = 20;
             string resStrat = string.Empty;
             bool resPwd = false;
+            bool resNonEditable = false;
+            int resBlockedCt = 0;
 
             bool ok = RunOnPersistentUiaWorker((uia, cacheReq) =>
             {
@@ -1883,7 +2023,9 @@ namespace FluentOsdPro
                     out resY,
                     out resH,
                     out resStrat,
-                    out resPwd);
+                    out resPwd,
+                    out resNonEditable,
+                    out resBlockedCt);
             }, timeoutMs);
 
             xPx = resX;
@@ -1891,6 +2033,8 @@ namespace FluentOsdPro
             heightPx = resH;
             strategy = resStrat;
             isPasswordField = resPwd;
+            isExplicitlyNonEditable = resNonEditable;
+            blockedControlTypeId = resBlockedCt;
             return ok;
         }
 
@@ -1905,26 +2049,31 @@ namespace FluentOsdPro
             out int yPx,
             out int heightPx,
             out string strategy,
-            out bool isPasswordField)
+            out bool isPasswordField,
+            out bool isExplicitlyNonEditable,
+            out int blockedControlTypeId)
         {
             xPx = 0;
             yPx = 0;
             heightPx = 20;
             strategy = string.Empty;
             isPasswordField = false;
+            isExplicitlyNonEditable = false;
+            blockedControlTypeId = 0;
 
             if (uia == IntPtr.Zero)
             {
                 return false;
             }
 
+            GetWindowThreadProcessId(fg, out uint fgPid);
             IntPtr focusedEle = IntPtr.Zero;
             try
             {
                 bool isMyGoFg = GetWindowClassNameSafe(fg).IndexOf("MyGo", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 GetWindowClassNameSafe(focusHwnd).IndexOf("MyGo", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                // 1) 优先使用 GetFocusedElementBuildCache (slot 12) 通过单次 IPC 预取 ControlType / IsPassword / BoundingRect / Patterns
+                // 1) 优先使用 GetFocusedElementBuildCache (slot 12) 通过单次 IPC 预取 ProcessId / ControlType / IsPassword / BoundingRect / Patterns
                 bool usedCache = false;
                 if (cacheReq != IntPtr.Zero)
                 {
@@ -1943,6 +2092,37 @@ namespace FluentOsdPro
 
                 if (focusedEle != IntPtr.Zero)
                 {
+                    bool focusedBelongsToFg = false;
+                    if (fgPid != 0)
+                    {
+                        ComGetCurrentControlTypeDelegate getPid = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(focusedEle, usedCache ? 52 : 20);
+                        if (getPid(focusedEle, out int elePid) == 0 && (uint)elePid == fgPid)
+                        {
+                            focusedBelongsToFg = true;
+                        }
+                    }
+
+                    if (focusedBelongsToFg)
+                    {
+                        ComGetCurrentControlTypeDelegate getCt = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(focusedEle, usedCache ? 53 : 21);
+                        bool isTerminalHost = GetWindowClassNameSafe(fg).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (getCt(focusedEle, out int ctId) == 0)
+                        {
+                            // 若目标窗口具有细粒度语义 UIA 控件角色（如 Edit / ListItem / TreeItem / Button），记录该窗口支持 UIA 角色裁决
+                            if (ctId == 50004 || IsNonEditableUiaControlType(ctId))
+                            {
+                                MarkWindowUiaControlTypeAware(fg);
+                            }
+
+                            if (!isTerminalHost && IsNonEditableUiaControlType(ctId))
+                            {
+                                isExplicitlyNonEditable = true;
+                                blockedControlTypeId = ctId;
+                                return false;
+                            }
+                        }
+                    }
+
                     if (TryExtractCaretFromNativeUiaElement(
                             focusedEle,
                             isSubtreeChild: false,

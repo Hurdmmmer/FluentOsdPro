@@ -18,6 +18,7 @@ static const LONG kProtoHasTsfFocus   = 0x20;
 static const LONG kProtoTsfTransitory = 0x40;
 static const LONG kProtoImrSupported  = 0x80;
 static const LONG kProtoImrHit        = 0x100;
+static const LONG kProtoImmDirectHit  = 0x200;
 
 static const LONG kProbeResultNone        = 0;
 static const LONG kProbeResultHit         = 1;
@@ -42,7 +43,7 @@ struct ImeHookSharedState
     LONG RelY;
     LONG WinWidth;
     LONG WinHeight;
-    LONG SourceKind;         // 1 = ImmCompositionWindow, 2 = ImmCandidateWindow, 3 = LocalCaret, 4 = TsfGetTextExt, 5 = ImrQueryCharPos
+    LONG SourceKind;         // 1 = ImmCompositionWindow, 2 = ImmCandidateWindow, 3 = LocalCaret, 4 = TsfGetTextExt, 5 = ImrQueryCharPos, 6 = ImmDirectQuery
     LONG LastCompStyle;
     LONG LastMsg;
     LONG LastWParam;
@@ -77,6 +78,8 @@ static ULONGLONG g_lastConfirmedSampleTick = 0;
 static HWND g_lastImmPushRootHwnd = NULL;
 static HWND g_imrSupportedRootHwnd = NULL;
 static HWND g_imrSupportedChildHwnd = NULL;
+static HWND g_immCaretRootHwnd = NULL;
+static HWND g_immCaretChildHwnd = NULL;
 static bool g_pendingPostInputSample = false;
 static bool g_postInputFollowUpArmed = false;
 static HWND g_pendingPostInputHwnd = NULL;
@@ -507,6 +510,10 @@ static int CollectImrCandidateWindows(HWND targetHwnd, HWND rootHwnd, HWND outLi
     {
         appendUnique(g_imrSupportedChildHwnd);
     }
+    if (g_immCaretRootHwnd == rootHwnd && g_immCaretChildHwnd != NULL)
+    {
+        appendUnique(g_immCaretChildHwnd);
+    }
     appendUnique(rootHwnd);
 
     // 仅遍历前若干个同线程可见子窗口，覆盖未聚焦子画布但由子画布承接 WM_IME_REQUEST 的架构
@@ -594,6 +601,135 @@ static bool TryQueryImrCharPositionSafe(
 }
 
 /// <summary>
+/// 直接从输入宿主子画布或窗口的活跃 HIMC 读取应用显式设置的 COMPOSITIONFORM / CANDIDATEFORM 光标位置与行高。
+/// 兼容仅通过 ImmSetCompositionWindow / ImmSetCandidateWindow 更新实时光标的引擎（如 mygo@ec96dbe0c477 驱动的 Kero）。
+/// </summary>
+static bool TryQueryDirectImmCaret(
+    HWND targetHwnd,
+    HWND rootHwnd,
+    const RECT& rootRect,
+    HWND* outActualTarget,
+    POINT* outPt,
+    LONG* outWidth,
+    LONG* outHeight,
+    bool* outKnownOwnerImcNull)
+{
+    *outActualTarget = targetHwnd;
+    *outWidth = 0;
+    *outHeight = 22;
+    *outKnownOwnerImcNull = false;
+
+    // 若已明确识别该顶层窗口由某个子画布（如 MyGoSurface）管理 HIMC，则严格只检查该子画布，
+    // 绝不回退读取顶层外壳窗口的默认空 HIMC，确保 ImmAssociateContextEx(child, 0, 0) 立即触发失效。
+    HWND candidates[6] = {};
+    int count = 0;
+    if (g_immCaretRootHwnd == rootHwnd && g_immCaretChildHwnd != NULL && IsWindow(g_immCaretChildHwnd))
+    {
+        candidates[count++] = g_immCaretChildHwnd;
+    }
+    else
+    {
+        count = CollectImrCandidateWindows(targetHwnd, rootHwnd, candidates);
+    }
+
+    for (int i = 0; i < count; i++)
+    {
+        HWND h = candidates[i];
+        HIMC hImc = ImmGetContext(h);
+        if (hImc == NULL)
+        {
+            if (g_immCaretRootHwnd == rootHwnd && g_immCaretChildHwnd == h)
+            {
+                *outKnownOwnerImcNull = true;
+            }
+            continue;
+        }
+
+        POINT clientPt = { 0, 0 };
+        bool hasPt = false;
+        LONG caretW = 0;
+        LONG caretH = 22;
+        bool hasExplicitHeight = false;
+
+        CANDIDATEFORM cand = {};
+        if (ImmGetCandidateWindow(hImc, 0, &cand) && cand.dwStyle != 0)
+        {
+            if ((cand.dwStyle & CFS_EXCLUDE) != 0)
+            {
+                LONG cw = cand.rcArea.right - cand.rcArea.left;
+                LONG ch = cand.rcArea.bottom - cand.rcArea.top;
+                if (ch >= 6 && ch <= 120)
+                {
+                    caretH = ch;
+                    hasExplicitHeight = true;
+                }
+                if (cw > 1 && cw <= 140)
+                {
+                    caretW = cw;
+                }
+                if (cand.rcArea.left != 0 || cand.rcArea.top != 0)
+                {
+                    clientPt.x = cand.rcArea.left;
+                    clientPt.y = cand.rcArea.top;
+                    hasPt = true;
+                }
+            }
+            else if (cand.ptCurrentPos.x != 0 || cand.ptCurrentPos.y != 0)
+            {
+                clientPt = cand.ptCurrentPos;
+                hasPt = true;
+            }
+        }
+
+        COMPOSITIONFORM cf = {};
+        if (ImmGetCompositionWindow(hImc, &cf) && cf.dwStyle != 0)
+        {
+            POINT pt = cf.ptCurrentPos;
+            if (pt.x == 0 && pt.y == 0 && (cf.dwStyle & CFS_RECT) != 0)
+            {
+                pt.x = cf.rcArea.left;
+                pt.y = cf.rcArea.top;
+            }
+            if (pt.x != 0 || pt.y != 0)
+            {
+                clientPt = pt;
+                hasPt = true;
+            }
+            if ((cf.dwStyle & CFS_RECT) != 0)
+            {
+                LONG cw = cf.rcArea.right - cf.rcArea.left;
+                LONG ch = cf.rcArea.bottom - cf.rcArea.top;
+                if (cw > 1 && cw <= 140 && caretW == 0)
+                {
+                    caretW = cw;
+                }
+                if (ch >= 6 && ch <= 120 && !hasExplicitHeight)
+                {
+                    caretH = ch;
+                }
+            }
+        }
+
+        ImmReleaseContext(h, hImc);
+
+        if (hasPt)
+        {
+            POINT screenPt = clientPt;
+            if (ClientToScreen(h, &screenPt) && IsPointReasonableInWindow(screenPt.x, screenPt.y, rootRect))
+            {
+                *outActualTarget = h;
+                *outPt = screenPt;
+                *outWidth = caretW;
+                *outHeight = caretH;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/// <summary>
 /// 检查真实输入宿主窗口（不回退至顶层外壳窗口）是否关联了活动 HIMC。
 /// </summary>
 static bool QueryDirectImcActive(HWND targetHwnd, HWND rootHwnd)
@@ -603,6 +739,11 @@ static bool QueryDirectImcActive(HWND targetHwnd, HWND rootHwnd)
         g_imrSupportedChildHwnd != NULL && IsWindow(g_imrSupportedChildHwnd))
     {
         imcCheckHwnd = g_imrSupportedChildHwnd;
+    }
+    else if (imcCheckHwnd == rootHwnd && g_immCaretRootHwnd == rootHwnd &&
+        g_immCaretChildHwnd != NULL && IsWindow(g_immCaretChildHwnd))
+    {
+        imcCheckHwnd = g_immCaretChildHwnd;
     }
 
     HIMC hImc = ImmGetContext(imcCheckHwnd);
@@ -978,8 +1119,34 @@ static void ExecuteDeferredCaretSample(
         return;
     }
 
-    // 已知纯 IMM32 窗口且宿主句柄已解绑 HIMC 时立即按协议作废
-    if (!hasImc && g_lastImmPushRootHwnd == rootHwnd)
+    // 2. 第二优先级：直接从活跃 HIMC 读取应用写入的 COMPOSITIONFORM / CANDIDATEFORM 实时光标与行高
+    HWND actualImmTarget = targetHwnd;
+    POINT immPt = { 0, 0 };
+    LONG immW = 0;
+    LONG immH = 22;
+    bool knownImmOwnerNull = false;
+    if (TryQueryDirectImmCaret(targetHwnd, rootHwnd, rootRect, &actualImmTarget, &immPt, &immW, &immH, &knownImmOwnerNull))
+    {
+        g_immCaretRootHwnd = rootHwnd;
+        g_immCaretChildHwnd = (actualImmTarget != rootHwnd) ? actualImmTarget : NULL;
+        pf = kProtoHasImc | kProtoImmDirectHit;
+
+        bool moved = (g_lastSamplePt.x != immPt.x || g_lastSamplePt.y != immPt.y);
+        g_lastSamplePt = immPt;
+        g_lastConfirmedSampleTick = now;
+
+        InterlockedIncrement(&shared->ExplicitPosUpdates);
+        WriteSharedCaretSample(shared, rootHwnd, actualImmTarget, rootRect, immPt, immW, immH, 6, pf, triggerMsg, 0, 0, now);
+
+        if (moved || isFollowUpRetry || isExplicitProbe || triggerMsg != WM_LBUTTONUP)
+        {
+            g_postInputFollowUpArmed = false;
+        }
+        CompleteProbeAck(shared, probeToken, kProbeResultHit);
+        return;
+    }
+
+    if (knownImmOwnerNull || (!hasImc && (g_lastImmPushRootHwnd == rootHwnd || g_immCaretRootHwnd == rootHwnd)))
     {
         g_postInputFollowUpArmed = false;
         InvalidateSharedCaret(shared, rootHwnd, triggerMsg, 0, pf);
@@ -987,7 +1154,7 @@ static void ExecuteDeferredCaretSample(
         return;
     }
 
-    // 2. 第二优先级：仅针对非过渡态原生 TSF 文档执行 GetTextExt 采样
+    // 3. 第三优先级：仅针对非过渡态原生 TSF 文档执行 GetTextExt 采样
     POINT tsfPt = { 0, 0 };
     LONG tsfW = 0;
     LONG tsfH = 22;
