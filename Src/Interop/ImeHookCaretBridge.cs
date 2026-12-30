@@ -144,7 +144,15 @@ namespace FluentOsdPro
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool GetWindowRect(IntPtr hWnd, out Win32Rect lpRect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWow64Process(IntPtr hProcess, [MarshalAs(UnmanagedType.Bool)] out bool wow64Process);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
@@ -181,10 +189,49 @@ namespace FluentOsdPro
         private static uint _attachedThreadId;
         private static IntPtr _attachedHwnd = IntPtr.Zero;
         private static int _lastSeenInvalidationGen;
+        private static ulong _lastPruneTickMs;
+
+        /// <summary>
+        /// 惰性清理已销毁窗口的缓存记录，避免长期常驻产生句柄键值残留或被新窗口复用。
+        /// </summary>
+        private static void PruneDeadWindowsLocked()
+        {
+            ulong now = GetTickCount64();
+            if (now >= _lastPruneTickMs && (now - _lastPruneTickMs) < 15000UL)
+            {
+                return;
+            }
+            _lastPruneTickMs = now;
+
+            if (PerWindowCache.Count > 0)
+            {
+                List<IntPtr> deadKeys = null;
+                foreach (KeyValuePair<IntPtr, CachedHookRecord> kv in PerWindowCache)
+                {
+                    if (kv.Key == IntPtr.Zero || !IsWindow(kv.Key))
+                    {
+                        if (deadKeys == null) deadKeys = new List<IntPtr>();
+                        deadKeys.Add(kv.Key);
+                    }
+                }
+                if (deadKeys != null)
+                {
+                    for (int i = 0; i < deadKeys.Count; i++)
+                    {
+                        PerWindowCache.Remove(deadKeys[i]);
+                    }
+                }
+            }
+
+            if (AutoHookedWindows.Count > 0)
+            {
+                AutoHookedWindows.RemoveWhere(h => h == IntPtr.Zero || !IsWindow(h));
+            }
+        }
 
         private static bool IsEligibleForAutoHook(IntPtr hwnd)
         {
-            if (hwnd == IntPtr.Zero)
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
             {
                 return false;
             }
@@ -206,7 +253,12 @@ namespace FluentOsdPro
                         string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(cls, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(cls, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "#32768", StringComparison.OrdinalIgnoreCase) ||
+                        cls.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                        cls.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        cls.IndexOf("ToolSaveBits", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        cls.IndexOf("PopupSaveBits", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         cls.IndexOf("snip-overlay", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         return false;
@@ -219,6 +271,21 @@ namespace FluentOsdPro
                     if (string.IsNullOrEmpty(name) || ExcludedProcessNames.Contains(name))
                     {
                         return false;
+                    }
+
+                    // 64 位钩子 DLL 无法挂载至 32 位 WOW64 进程线程，提前预检跳过无效挂载
+                    if (IntPtr.Size == 8)
+                    {
+                        try
+                        {
+                            if (IsWow64Process(p.Handle, out bool isWow64) && isWow64)
+                            {
+                                return false;
+                            }
+                        }
+                        catch
+                        {
+                        }
                     }
                 }
 
@@ -308,6 +375,7 @@ namespace FluentOsdPro
                 if (Math.Abs(curW - rec.WinWidth) > MaxWindowSizeDriftPx ||
                     Math.Abs(curH - rec.WinHeight) > MaxWindowSizeDriftPx)
                 {
+                    PerWindowCache.Remove(fg);
                     explicitlyInvalidated = true;
                     return false;
                 }
@@ -354,6 +422,8 @@ namespace FluentOsdPro
                     diagnostic = "bridgeUnavailable";
                     return false;
                 }
+
+                PruneDeadWindowsLocked();
 
                 if (!IsEligibleForAutoHook(fg))
                 {
@@ -433,6 +503,8 @@ namespace FluentOsdPro
                 {
                     return;
                 }
+
+                PruneDeadWindowsLocked();
 
                 if (fg == IntPtr.Zero || !AutoHookedWindows.Contains(fg))
                 {
@@ -565,6 +637,7 @@ namespace FluentOsdPro
                 if (Math.Abs(curW - rec.WinWidth) > MaxWindowSizeDriftPx ||
                     Math.Abs(curH - rec.WinHeight) > MaxWindowSizeDriftPx)
                 {
+                    PerWindowCache.Remove(fg);
                     diagnostic = "windowResized(" + rec.WinWidth + "x" + rec.WinHeight + "->" + curW + "x" + curH + "," + stats + ")";
                     return false;
                 }

@@ -163,6 +163,7 @@ namespace FluentOsdPro
         private bool _highPrecisionTimerEnabled;
         private bool _needsForceRestyle;
         private int _displayRecoveryStep;
+        private long _lastDisplayChangeScheduleTick = -10000L;
         private bool? _lastAppliedDark;
         private bool? _lastAppliedAcrylic;
 
@@ -447,19 +448,29 @@ namespace FluentOsdPro
                 msg == WmPowerBroadcast ||
                 msg == WmDwmCompositionChanged)
             {
-                // Screen rotation / resolution / DWM / power transitions invalidate DWM's CAcrylicSheet
-                // asynchronously over ~100..450ms. Mark dirty immediately AND run multi-stage delayed re-assertions
-                // so neither active volume adjustments nor post-rotation popups ever turn transparent or stay mispositioned.
+                // 合并 320ms 内连续到达的多条 WM_DISPLAYCHANGE，避免物理屏与虚拟屏切换瞬间重复刷屏与同步重建
+                long now = Program.MonotonicTickMs();
+                bool isDisplayBurst = msg == WmDisplayChange &&
+                                      (now - _lastDisplayChangeScheduleTick) >= 0 &&
+                                      (now - _lastDisplayChangeScheduleTick) < 320;
+                if (msg == WmDisplayChange)
+                {
+                    _lastDisplayChangeScheduleTick = now;
+                }
+
                 _lastAppliedDark = null;
                 _lastAppliedAcrylic = null;
-                Program.LogInfo("[VolumeOSD] Display/DWM recovery scheduled: msg=" + FormatRecoveryMessageName(msg) + " (wParam=0x" + wParam.ToInt64().ToString("X", CultureInfo.InvariantCulture) + ", visible=" + IsCurrentlyVisible + ")");
                 if (msg == WmPowerBroadcast)
                 {
                     AudioVolumeController.OnPowerBroadcast((int)wParam.ToInt64());
                 }
                 _needsForceRestyle = true;
-                TaskbarMicaSync.NotifySettingChange();
-                ScheduleDisplayRecovery();
+                if (!isDisplayBurst)
+                {
+                    Program.LogInfo("[VolumeOSD] Display/DWM recovery scheduled: msg=" + FormatRecoveryMessageName(msg) + " (wParam=0x" + wParam.ToInt64().ToString("X", CultureInfo.InvariantCulture) + ", visible=" + IsCurrentlyVisible + ")");
+                    TaskbarMicaSync.NotifySettingChange();
+                }
+                ScheduleDisplayRecovery(immediateRenderPass: !isDisplayBurst);
             }
             else if (msg == WmDpiChanged)
             {
@@ -501,17 +512,20 @@ namespace FluentOsdPro
             return "0x" + msg.ToString("X", CultureInfo.InvariantCulture);
         }
 
-        private void ScheduleDisplayRecovery()
+        private void ScheduleDisplayRecovery(bool immediateRenderPass = true)
         {
             _displayRecoveryStep = 0;
             _displayRecoveryTimer.Stop();
             _displayRecoveryTimer.Interval = TimeSpan.FromMilliseconds(DisplayRecoveryDelaysMs[0]);
             _displayRecoveryTimer.Start();
 
-            Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+            if (immediateRenderPass)
             {
-                RecoverFromDisplayOrDwmChange();
-            }));
+                Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+                {
+                    RecoverFromDisplayOrDwmChange();
+                }));
+            }
         }
 
         private void OnDisplayRecoveryTimerTick(object sender, EventArgs e)

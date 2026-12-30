@@ -16,6 +16,29 @@ namespace FluentOsdPro
         FollowCursor = 6  // Follow text caret / mouse cursor (InputSourcePro style)
     }
 
+    /// <summary>
+    /// 跟随输入光标模式下，输入法指示器相对于文本光标的显示方位。
+    /// </summary>
+    internal enum CaretRelativePosition
+    {
+        /// <summary>光标右上方（默认）。</summary>
+        TopRight = 0,
+        /// <summary>光标正上方（上居中）。</summary>
+        TopCenter = 1,
+        /// <summary>光标左上方。</summary>
+        TopLeft = 2,
+        /// <summary>光标右下方。</summary>
+        BottomRight = 3,
+        /// <summary>光标正下方（下居中）。</summary>
+        BottomCenter = 4,
+        /// <summary>光标左下方。</summary>
+        BottomLeft = 5,
+        /// <summary>光标正左方（左侧垂直居中）。</summary>
+        LeftCenter = 6,
+        /// <summary>光标正右方（右侧垂直居中）。</summary>
+        RightCenter = 7
+    }
+
     internal enum OsdAnimationStyle
     {
         SpringPop = 0,   // 灵动回弹 (InputSourcePro / macOS Sonoma style: badge center pop + horizontal text ease)
@@ -83,6 +106,11 @@ namespace FluentOsdPro
         }
 
         public OsdPosition StatusOsdPosition { get; set; } = OsdPosition.FollowCursor;
+
+        /// <summary>
+        /// 跟随输入光标时，状态指示器相对于光标的锚点方位。
+        /// </summary>
+        public CaretRelativePosition CaretRelativePos { get; set; } = CaretRelativePosition.TopRight;
 
         public static AppSettings Current
         {
@@ -178,6 +206,18 @@ namespace FluentOsdPro
                     settings.StatusOsdPosition = (OsdPosition)posInt;
                 }
 
+                string caretRelStr = ReadString(json, "CaretRelativePosition", "TopRight");
+                if (Enum.TryParse(caretRelStr, true, out CaretRelativePosition parsedCaretRel) &&
+                    Enum.IsDefined(typeof(CaretRelativePosition), parsedCaretRel))
+                {
+                    settings.CaretRelativePos = parsedCaretRel;
+                }
+                else if (int.TryParse(caretRelStr, out int caretRelInt) &&
+                         Enum.IsDefined(typeof(CaretRelativePosition), caretRelInt))
+                {
+                    settings.CaretRelativePos = (CaretRelativePosition)caretRelInt;
+                }
+
                 string langStr = ReadString(json, "Language", "Auto");
                 if (Enum.TryParse(langStr, true, out AppLanguage parsedLang) && Enum.IsDefined(typeof(AppLanguage), parsedLang))
                 {
@@ -254,6 +294,7 @@ namespace FluentOsdPro
                     sb.AppendLine("  \"OsdAnimationEnabled\": " + (OsdAnimationEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"StatusOsdAnimationStyle\": \"" + StatusOsdAnimationStyle.ToString() + "\",");
                     sb.AppendLine("  \"StatusOsdPosition\": \"" + StatusOsdPosition.ToString() + "\",");
+                    sb.AppendLine("  \"CaretRelativePosition\": \"" + CaretRelativePos.ToString() + "\",");
                     sb.AppendLine("  \"BoundaryFeedbackStyle\": \"" + BoundaryFeedbackStyle.ToString() + "\",");
                     sb.AppendLine("  \"ThreeFingerDragEnabled\": " + (ThreeFingerDragEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"ThreeFingerDragSensitivity\": " + ThreeFingerDragSensitivity.ToString() + ",");

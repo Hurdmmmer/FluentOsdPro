@@ -85,6 +85,7 @@ namespace FluentOsdPro
         private double _glideToTopDip;
         private long _glideStartTickMs;
         private OsdPlacement _activePlacement;
+        private bool _placedBelowCaret;
         private IntPtr _lastLockedFgHwnd = IntPtr.Zero;
         private long _lastLockedCaretVersion = -1;
 
@@ -614,6 +615,7 @@ namespace FluentOsdPro
             _currentDpiY = placement.DpiScaleY > 0 ? placement.DpiScaleY : 1.0;
             _badgeLeftDip = placement.Left;
             _badgeTopDip = placement.FinalTop;
+            _placedBelowCaret = anchor.YPx > 0 && _badgeTopDip >= ((anchor.YPx / _currentDpiY) + 4.0);
 
             double visibleMs = durationOverrideMs ?? (isPassive
                 ? PassiveBadgeMaxIdleMs
@@ -678,7 +680,7 @@ namespace FluentOsdPro
             _animRoot.Opacity = 0.0;
             _rootScale.ScaleX = animate ? 0.82 : 1.0;
             _rootScale.ScaleY = animate ? 0.82 : 1.0;
-            _rootTranslate.Y = animate ? 3.0 : 0.0;
+            _rootTranslate.Y = animate ? (_placedBelowCaret ? -3.0 : 3.0) : 0.0;
 
             ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: true);
             Width = _canvasSizeDip;
@@ -793,7 +795,7 @@ namespace FluentOsdPro
 
         public void HidePassiveNow(string reason)
         {
-            if (!_isPassive || !IsCurrentlyVisible)
+            if (!_isPassive || !IsCurrentlyVisible || _phase == BadgePhase.Exiting)
             {
                 return;
             }
@@ -859,10 +861,11 @@ namespace FluentOsdPro
                 return;
             }
 
+            double fromY = _placedBelowCaret ? -3.0 : 3.0;
             _animRoot.Opacity = startOpacity;
             _rootScale.ScaleX = 0.82;
             _rootScale.ScaleY = 0.82;
-            _rootTranslate.Y = 3.0;
+            _rootTranslate.Y = fromY;
 
             CubicEase easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
             easeOut.Freeze();
@@ -877,7 +880,7 @@ namespace FluentOsdPro
                 EasingFunction = easeOut,
                 FillBehavior = FillBehavior.HoldEnd
             };
-            DoubleAnimation liftIn = new DoubleAnimation(3.0, 0.0, TimeSpan.FromMilliseconds(EnterScaleMs))
+            DoubleAnimation liftIn = new DoubleAnimation(fromY, 0.0, TimeSpan.FromMilliseconds(EnterScaleMs))
             {
                 EasingFunction = easeOut,
                 FillBehavior = FillBehavior.HoldEnd
@@ -951,7 +954,7 @@ namespace FluentOsdPro
                 EasingFunction = easeIn,
                 FillBehavior = FillBehavior.HoldEnd
             };
-            DoubleAnimation dropOut = new DoubleAnimation(curY, 2.0, dur)
+            DoubleAnimation dropOut = new DoubleAnimation(curY, _placedBelowCaret ? -2.0 : 2.0, dur)
             {
                 EasingFunction = easeIn,
                 FillBehavior = FillBehavior.HoldEnd

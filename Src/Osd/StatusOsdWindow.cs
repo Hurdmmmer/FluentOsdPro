@@ -151,6 +151,7 @@ namespace FluentOsdPro
         private bool _highPrecisionTimerEnabled;
         private bool _needsForceRestyle;
         private int _displayRecoveryStep;
+        private long _lastDisplayChangeScheduleTick = -10000L;
 
         private OsdVisualMode _lastVisualMode = OsdVisualMode.None;
         private bool? _lastStateEnabled;
@@ -182,6 +183,7 @@ namespace FluentOsdPro
         private long _lastLockedCaretVersion = -1;
         private IntPtr _lastLockedFgHwnd = IntPtr.Zero;
         private OsdPosition _lastLockedPositionMode = OsdPosition.SameAsVolume;
+        private CaretRelativePosition _lastLockedCaretRelativePos = CaretRelativePosition.TopRight;
         private bool _lastLockedWasCompact;
         private bool _isCompactBadgeMode;
         private bool _isPassiveFocusBadge;
@@ -522,12 +524,24 @@ namespace FluentOsdPro
                 msg == WmPowerBroadcast ||
                 msg == WmDwmCompositionChanged)
             {
+                long now = Program.MonotonicTickMs();
+                bool isDisplayBurst = msg == WmDisplayChange &&
+                                      (now - _lastDisplayChangeScheduleTick) >= 0 &&
+                                      (now - _lastDisplayChangeScheduleTick) < 320;
+                if (msg == WmDisplayChange)
+                {
+                    _lastDisplayChangeScheduleTick = now;
+                }
+
                 _lastAppliedDark = null;
                 _lastAppliedAcrylic = null;
-                Program.LogInfo("[StatusOSD] Display/DWM recovery scheduled: msg=" + FormatRecoveryMessageName(msg) + " (wParam=0x" + wParam.ToInt64().ToString("X", CultureInfo.InvariantCulture) + ", visible=" + IsCurrentlyVisible + ")");
                 _needsForceRestyle = true;
-                TaskbarMicaSync.NotifySettingChange();
-                ScheduleDisplayRecovery();
+                if (!isDisplayBurst)
+                {
+                    Program.LogInfo("[StatusOSD] Display/DWM recovery scheduled: msg=" + FormatRecoveryMessageName(msg) + " (wParam=0x" + wParam.ToInt64().ToString("X", CultureInfo.InvariantCulture) + ", visible=" + IsCurrentlyVisible + ")");
+                    TaskbarMicaSync.NotifySettingChange();
+                }
+                ScheduleDisplayRecovery(immediateRenderPass: !isDisplayBurst);
             }
             else if (msg == WmDpiChanged)
             {
@@ -572,17 +586,20 @@ namespace FluentOsdPro
             return "0x" + msg.ToString("X", CultureInfo.InvariantCulture);
         }
 
-        private void ScheduleDisplayRecovery()
+        private void ScheduleDisplayRecovery(bool immediateRenderPass = true)
         {
             _displayRecoveryStep = 0;
             _displayRecoveryTimer.Stop();
             _displayRecoveryTimer.Interval = TimeSpan.FromMilliseconds(DisplayRecoveryDelaysMs[0]);
             _displayRecoveryTimer.Start();
 
-            Dispatcher.BeginInvoke(new Action(() =>
+            if (immediateRenderPass)
             {
-                RecoverFromDisplayOrDwmChange();
-            }), DispatcherPriority.Render);
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    RecoverFromDisplayOrDwmChange();
+                }), DispatcherPriority.Render);
+            }
         }
 
         private void OnDisplayRecoveryTimerTick(object sender, EventArgs e)
@@ -773,6 +790,7 @@ namespace FluentOsdPro
             _lastLockedFgHwnd = anchor.Hwnd;
             _lastLockedCaretVersion = OsdPlacementService.CaretInvalidationVersion;
             _lastLockedPositionMode = OsdPosition.FollowCursor;
+            _lastLockedCaretRelativePos = AppSettings.Current.CaretRelativePos;
             _lastLockedWasCompact = true;
 
             _caretBadgeWindow.ShowBadge(
@@ -782,6 +800,36 @@ namespace FluentOsdPro
                 isEnabled: isEnabled,
                 anchor: anchor,
                 reuseLockedPlacement: false);
+        }
+
+        /// <summary>
+        /// 在指定屏幕参考锚点旁实时预览当前所选的光标相对方位效果。
+        /// </summary>
+        public void ShowCaretAnchorPreview(int anchorXPx, int anchorYPx, int anchorHeightPx)
+        {
+            EnsurePrewarmed();
+            if (IsWideCurrentlyVisible)
+            {
+                CompleteHide();
+            }
+
+            _isPassiveFocusBadge = false;
+            Program.StopPassiveCaretFollow();
+            ExactCaretAnchor previewAnchor = new ExactCaretAnchor(
+                IntPtr.Zero,
+                anchorXPx,
+                anchorYPx,
+                anchorHeightPx > 0 ? anchorHeightPx : 22,
+                "SettingsCaretAnchorPreview");
+
+            _caretBadgeWindow.ShowBadge(
+                isPassive: false,
+                isLock: false,
+                badgeGlyph: "中",
+                isEnabled: true,
+                anchor: previewAnchor,
+                reuseLockedPlacement: false,
+                durationOverrideMs: 1100.0);
         }
 
         /// <summary>
@@ -1002,11 +1050,13 @@ namespace FluentOsdPro
             IntPtr curFg = GetForegroundWindow();
             long curCaretVer = OsdPlacementService.CaretInvalidationVersion;
             OsdPosition posMode = AppSettings.Current.StatusOsdPosition;
+            CaretRelativePosition relPosMode = AppSettings.Current.CaretRelativePos;
 
             bool reuseLockedPlacement =
                 wasVisible &&
                 posMode == OsdPosition.FollowCursor &&
                 _lastLockedPositionMode == OsdPosition.FollowCursor &&
+                relPosMode == _lastLockedCaretRelativePos &&
                 curFg != IntPtr.Zero &&
                 curFg == _lastLockedFgHwnd &&
                 curCaretVer == _lastLockedCaretVersion;
@@ -1036,6 +1086,7 @@ namespace FluentOsdPro
                     _lastLockedFgHwnd = curFg;
                     _lastLockedCaretVersion = curCaretVer;
                     _lastLockedPositionMode = posMode;
+                    _lastLockedCaretRelativePos = relPosMode;
                     _lastLockedWasCompact = true;
                 }
 
@@ -1104,6 +1155,7 @@ namespace FluentOsdPro
                 _lastLockedFgHwnd = curFg;
                 _lastLockedCaretVersion = curCaretVer;
                 _lastLockedPositionMode = posMode;
+                _lastLockedCaretRelativePos = relPosMode;
                 _lastLockedWasCompact = true;
             }
             else
@@ -1125,6 +1177,7 @@ namespace FluentOsdPro
                 _lastLockedFgHwnd = curFg;
                 _lastLockedCaretVersion = curCaretVer;
                 _lastLockedPositionMode = posMode;
+                _lastLockedCaretRelativePos = relPosMode;
                 _lastLockedWasCompact = false;
             }
 

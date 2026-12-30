@@ -150,6 +150,25 @@ namespace FluentOsdPro
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentThreadId();
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessBasicInformation
+        {
+            public IntPtr ExitStatus;
+            public IntPtr PebBaseAddress;
+            public IntPtr AffinityMask;
+            public IntPtr BasePriority;
+            public IntPtr UniqueProcessId;
+            public IntPtr InheritedFromUniqueProcessId;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQueryInformationProcess(
+            IntPtr processHandle,
+            int processInformationClass,
+            ref ProcessBasicInformation processInformation,
+            int processInformationLength,
+            out int returnLength);
+
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
@@ -287,6 +306,7 @@ namespace FluentOsdPro
         private static bool _wasInEditableInput;
         private static int _lastFocusBadgeCaretX;
         private static int _lastFocusBadgeCaretY;
+        private static string _lastFocusBadgeStrategy = string.Empty;
         private static long _lastFocusBadgeShownTick = -10000L;
         private static int _focusBadgeMouseWaitRetries;
         private static string _pendingFocusBadgeTrigger = string.Empty;
@@ -618,6 +638,48 @@ namespace FluentOsdPro
             return 0;
         }
 
+        /// <summary>
+        /// 检测当前进程是否由 Windows 计划任务宿主直接拉起，防止首次 schtasks /Run 热替换时误调 schtasks /End 终止自身。
+        /// </summary>
+        private static bool IsCurrentProcessLaunchedByTaskScheduler()
+        {
+            try
+            {
+                using (Process cur = Process.GetCurrentProcess())
+                {
+                    ProcessBasicInformation pbi = new ProcessBasicInformation();
+                    int status = NtQueryInformationProcess(
+                        cur.Handle,
+                        0,
+                        ref pbi,
+                        Marshal.SizeOf(typeof(ProcessBasicInformation)),
+                        out _);
+                    if (status != 0)
+                    {
+                        return false;
+                    }
+
+                    int parentPid = pbi.InheritedFromUniqueProcessId.ToInt32();
+                    if (parentPid <= 0)
+                    {
+                        return false;
+                    }
+
+                    using (Process parent = Process.GetProcessById(parentPid))
+                    {
+                        string parentName = parent.ProcessName ?? string.Empty;
+                        return string.Equals(parentName, "svchost", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(parentName, "taskeng", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(parentName, "taskhostw", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static void StopExistingInstances()
         {
             try
@@ -644,26 +706,29 @@ namespace FluentOsdPro
                     return;
                 }
 
-                // Try stopping via Task Scheduler first in case the previous instance was launched by the logon task
-                string[] taskNames = new[] { "FluentOsdPro", "UULocalVolumeGuard" };
-                for (int t = 0; t < taskNames.Length; t++)
+                // 仅当当前实例并非由计划任务拉起时才调用 schtasks /End，避免计划任务实例自我终结 (267014)
+                if (!IsCurrentProcessLaunchedByTaskScheduler())
                 {
-                    try
+                    string[] taskNames = new[] { "FluentOsdPro", "UULocalVolumeGuard" };
+                    for (int t = 0; t < taskNames.Length; t++)
                     {
-                        ProcessStartInfo psi = new ProcessStartInfo
+                        try
                         {
-                            FileName = "schtasks.exe",
-                            Arguments = "/End /TN \"" + taskNames[t] + "\"",
-                            CreateNoWindow = true,
-                            UseShellExecute = false
-                        };
-                        using (Process sp = Process.Start(psi))
-                        {
-                            sp?.WaitForExit(1500);
+                            ProcessStartInfo psi = new ProcessStartInfo
+                            {
+                                FileName = "schtasks.exe",
+                                Arguments = "/End /TN \"" + taskNames[t] + "\"",
+                                CreateNoWindow = true,
+                                UseShellExecute = false
+                            };
+                            using (Process sp = Process.Start(psi))
+                            {
+                                sp?.WaitForExit(1500);
+                            }
                         }
-                    }
-                    catch
-                    {
+                        catch
+                        {
+                        }
                     }
                 }
 
@@ -965,6 +1030,14 @@ namespace FluentOsdPro
         public static void ShowCapsLockPreview(bool isOn)
         {
             _statusOsdWindow?.ShowCapsLock(isOn);
+        }
+
+        /// <summary>
+        /// 在指定屏幕参考点展示光标相对方位的实时预览徽章。
+        /// </summary>
+        public static void ShowCaretAnchorPreview(int anchorXPx, int anchorYPx, int anchorHeightPx)
+        {
+            _statusOsdWindow?.ShowCaretAnchorPreview(anchorXPx, anchorYPx, anchorHeightPx);
         }
 
         public static void ShowVolumePreview()
@@ -1311,6 +1384,7 @@ namespace FluentOsdPro
             _wasInEditableInput = true;
             _lastFocusBadgeCaretX = anchor.XPx;
             _lastFocusBadgeCaretY = anchor.YPx;
+            _lastFocusBadgeStrategy = anchor.Strategy ?? string.Empty;
             _lastFocusBadgeShownTick = MonotonicTickMs();
         }
 
@@ -1400,11 +1474,12 @@ namespace FluentOsdPro
                 return;
             }
 
+            string preferredStrategy = _lastFocusBadgeStrategy;
             Task.Run(() =>
             {
                 try
                 {
-                    bool found = OsdPlacementService.TryFollowPassiveCaret(fg, out ExactCaretAnchor newAnchor, out bool leftEditable);
+                    bool found = OsdPlacementService.TryFollowPassiveCaret(fg, preferredStrategy, out ExactCaretAnchor newAnchor, out bool leftEditable);
                     _uiDispatcher?.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
                     {
                         if (_statusOsdWindow == null ||
@@ -1430,6 +1505,7 @@ namespace FluentOsdPro
                             return;
                         }
 
+                        _lastFocusBadgeStrategy = newAnchor.Strategy ?? string.Empty;
                         int dx = Math.Abs(newAnchor.XPx - _lastFocusBadgeCaretX);
                         int dy = Math.Abs(newAnchor.YPx - _lastFocusBadgeCaretY);
                         if (dx >= 4 || dy >= 4)
@@ -1606,6 +1682,7 @@ namespace FluentOsdPro
                         _wasInEditableInput = true;
                         _lastFocusBadgeCaretX = anchor.XPx;
                         _lastFocusBadgeCaretY = anchor.YPx;
+                        _lastFocusBadgeStrategy = anchor.Strategy ?? string.Empty;
                         _lastFocusBadgeShownTick = now;
 
                         string reasonTag = isNewWindow ? "AppSwitch"
@@ -1954,7 +2031,8 @@ namespace FluentOsdPro
                 if (string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(cls, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(cls, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cls, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                    cls.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                    cls.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     string.Equals(cls, "#32768", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase))
@@ -2229,6 +2307,26 @@ namespace FluentOsdPro
             int currentExStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
             lock (_nativeFlyoutLock)
             {
+                if (_suppressedWin11FlyoutOriginalExStyles.Count > 0 && !alreadyTracked)
+                {
+                    List<IntPtr> deadFlyouts = null;
+                    foreach (KeyValuePair<IntPtr, int> kv in _suppressedWin11FlyoutOriginalExStyles)
+                    {
+                        if (kv.Key == IntPtr.Zero || !IsWindow(kv.Key))
+                        {
+                            if (deadFlyouts == null) deadFlyouts = new List<IntPtr>();
+                            deadFlyouts.Add(kv.Key);
+                        }
+                    }
+                    if (deadFlyouts != null)
+                    {
+                        for (int i = 0; i < deadFlyouts.Count; i++)
+                        {
+                            _suppressedWin11FlyoutOriginalExStyles.Remove(deadFlyouts[i]);
+                        }
+                    }
+                }
+
                 if (!_suppressedWin11FlyoutOriginalExStyles.ContainsKey(hwnd))
                 {
                     _suppressedWin11FlyoutOriginalExStyles[hwnd] = currentExStyle;
@@ -2447,10 +2545,24 @@ namespace FluentOsdPro
             if (!ShouldKeyboardHookBeActive())
             {
                 UninstallKeyboardHook(reason);
+                return;
             }
-            else
+
+            // 钩子未挂载时执行首次安装；已挂载时仅在远程守护开启且前台为目标远程窗口（或切桌面会话中）才置顶重装，
+            // 彻底消除本地日常切换普通窗口时无意义卸载/重装全局键盘钩子的开销与漏键风险。
+            if (!_isHookActive || _kbHookId == IntPtr.Zero)
             {
                 ReinstallKeyboardHookToTop(reason);
+                return;
+            }
+
+            if (_isGuardEnabled)
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (_inDesktopSwitchSession || (fg != IntPtr.Zero && IsWindowTargetProcess(fg)))
+                {
+                    ReinstallKeyboardHookToTop(reason);
+                }
             }
         }
 
@@ -2522,14 +2634,8 @@ namespace FluentOsdPro
         private static void ReinstallKeyboardHookToTop(string reason)
         {
             IntPtr oldHook = _kbHookId;
-            IntPtr newHook = IntPtr.Zero;
-
-            using (Process curProcess = Process.GetCurrentProcess())
-            using (ProcessModule curModule = curProcess.MainModule)
-            {
-                IntPtr hMod = GetModuleHandle(curModule.ModuleName);
-                newHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbProc, hMod, 0);
-            }
+            IntPtr hMod = _ownModuleHandle != IntPtr.Zero ? _ownModuleHandle : GetModuleHandle(null);
+            IntPtr newHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbProc, hMod, 0);
 
             if (newHook != IntPtr.Zero)
             {
@@ -2792,22 +2898,6 @@ namespace FluentOsdPro
                         else
                         {
                             _hookShiftTapCandidate = false;
-                            if (!IsPotentialImeSwitchKey(vkCode))
-                            {
-                                OsdPlacementService.InvalidateCaretCache();
-                                if (!IsNonTypingModifierOrMediaKey(vkCode))
-                                {
-                                    _lastTypingKeystrokeTick = MonotonicTickMs();
-                                    Interlocked.Increment(ref _focusBadgeProbeSeq);
-                                    if (isDown && _statusOsdWindow != null && _statusOsdWindow.IsCurrentlyVisible)
-                                    {
-                                        _uiDispatcher?.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
-                                        {
-                                            _statusOsdWindow?.HandleUserTypingKeystroke();
-                                        }));
-                                    }
-                                }
-                            }
                         }
                     }
 
@@ -3318,14 +3408,24 @@ namespace FluentOsdPro
                 lock (LogLock)
                 {
                     FileInfo fi = new FileInfo(_logFilePath);
-                    if (fi.Exists && fi.Length > 512 * 1024)
+                    if (fi.Exists && fi.Length > 1024 * 1024)
                     {
-                        File.WriteAllText(_logFilePath, line, Encoding.UTF8);
+                        string backupPath = _logFilePath + ".old";
+                        try
+                        {
+                            if (File.Exists(backupPath))
+                            {
+                                File.Delete(backupPath);
+                            }
+                            File.Move(_logFilePath, backupPath);
+                        }
+                        catch
+                        {
+                            File.WriteAllText(_logFilePath, line, Encoding.UTF8);
+                            return;
+                        }
                     }
-                    else
-                    {
-                        File.AppendAllText(_logFilePath, line, Encoding.UTF8);
-                    }
+                    File.AppendAllText(_logFilePath, line, Encoding.UTF8);
                 }
             }
             catch

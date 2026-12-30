@@ -101,6 +101,28 @@ namespace FluentOsdPro
         private TextBlock _transparencyValueText;
         private ComboBox _animStyleCombo;
         private ComboBox _positionCombo;
+        private ComboBox _caretRelativeCombo;
+        private Border _caretRelativeCard;
+
+        /// <summary>
+        /// 根据当前浮窗位置模式同步光标相对方位卡片的可用态，保持常驻展示不隐藏。
+        /// </summary>
+        private void UpdateCaretRelativeCardState(OsdPosition pos)
+        {
+            bool followCaret = pos == OsdPosition.FollowCursor;
+            if (_caretRelativeCombo != null)
+            {
+                _caretRelativeCombo.IsEnabled = followCaret;
+            }
+            if (_caretRelativeCard != null)
+            {
+                bool zh = ThemeService.IsSystemChinese();
+                _caretRelativeCard.Opacity = followCaret ? 1.0 : 0.55;
+                _caretRelativeCard.ToolTip = followCaret
+                    ? null
+                    : (zh ? "将上方「浮窗位置」设为「跟随输入光标」后可调整此项" : "Select 'Follow Text Caret' in Status Flyout Position above to enable");
+            }
+        }
 
         // Controls - Page 1: Touchpad Three-Finger Drag
         private CheckBox _touchpadToggle;
@@ -508,6 +530,8 @@ namespace FluentOsdPro
 
                 SelectComboByTag(_animStyleCombo, s.StatusOsdAnimationStyle);
                 SelectComboByTag(_positionCombo, s.StatusOsdPosition);
+                SelectComboByTag(_caretRelativeCombo, s.CaretRelativePos);
+                UpdateCaretRelativeCardState(s.StatusOsdPosition);
 
                 if (_touchpadToggle != null) _touchpadToggle.IsChecked = Program.IsThreeFingerDragEnabled;
                 if (_touchpadSensSlider != null) _touchpadSensSlider.Value = s.ThreeFingerDragSensitivity;
@@ -1175,14 +1199,14 @@ namespace FluentOsdPro
                     }
                 }));
 
-            _positionCombo = CreateThemedComboBox(isDark, accentColor, 196);
-            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "跟随输入光标" : "Follow Text Caret", OsdPosition.FollowCursor, isDark, accentColor));
-            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "底部居中 (同音量)" : "Bottom Center", OsdPosition.SameAsVolume, isDark, accentColor));
-            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕顶部居中" : "Top Center", OsdPosition.TopCenter, isDark, accentColor));
-            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕左上角" : "Top Left", OsdPosition.TopLeft, isDark, accentColor));
-            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕右上角" : "Top Right", OsdPosition.TopRight, isDark, accentColor));
-            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕左下角" : "Bottom Left", OsdPosition.BottomLeft, isDark, accentColor));
-            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕右下角" : "Bottom Right", OsdPosition.BottomRight, isDark, accentColor));
+            _positionCombo = CreateThemedComboBox(isDark, accentColor, 212);
+            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "跟随输入光标 (小方块)" : "Follow Text Caret (Mini Badge)", OsdPosition.FollowCursor, isDark, accentColor));
+            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕底部居中 (同音量)" : "Screen - Bottom Center", OsdPosition.SameAsVolume, isDark, accentColor));
+            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕顶部居中" : "Screen - Top Center", OsdPosition.TopCenter, isDark, accentColor));
+            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕左上角" : "Screen - Top Left", OsdPosition.TopLeft, isDark, accentColor));
+            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕右上角" : "Screen - Top Right", OsdPosition.TopRight, isDark, accentColor));
+            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕左下角" : "Screen - Bottom Left", OsdPosition.BottomLeft, isDark, accentColor));
+            _positionCombo.Items.Add(CreateThemedComboBoxItem(zh ? "屏幕右下角" : "Screen - Bottom Right", OsdPosition.BottomRight, isDark, accentColor));
             _positionCombo.SelectionChanged += (s, e) =>
             {
                 if (_suppressEvents) return;
@@ -1190,14 +1214,56 @@ namespace FluentOsdPro
                 {
                     AppSettings.Current.StatusOsdPosition = pos;
                     AppSettings.Current.Save();
+                    UpdateCaretRelativeCardState(pos);
                     Program.ShowImePreview(0);
                 }
             };
             content.Children.Add(CreateControlSettingCard(
                 "\uE81D", iconFont,
                 zh ? "输入法 / 大写锁定浮窗位置" : "Status Flyout Position",
-                zh ? "支持精准跟随编辑器与现代终端输入框，无焦点输入框时自动回退至底部居中" : "Follows active text cursor & terminal input box, falling back to bottom-center",
+                zh ? "选「跟随输入光标」启用光标迷你小方块；选其他屏幕方位则固定显示为完整胶囊" : "Use 'Follow Text Caret' for the cursor mini badge, or pin a wide capsule to a screen edge",
                 _positionCombo, cardBrush, cardHoverBrush, cardStrokeBrush));
+
+            _caretRelativeCombo = CreateThemedComboBox(isDark, accentColor, 212);
+            _caretRelativeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "光标右上方 (默认)" : "Caret - Top-Right (Default)", CaretRelativePosition.TopRight, isDark, accentColor));
+            _caretRelativeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "光标正上方 (上居中)" : "Caret - Top-Center (Above)", CaretRelativePosition.TopCenter, isDark, accentColor));
+            _caretRelativeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "光标左上方" : "Caret - Top-Left", CaretRelativePosition.TopLeft, isDark, accentColor));
+            _caretRelativeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "光标右下方" : "Caret - Bottom-Right", CaretRelativePosition.BottomRight, isDark, accentColor));
+            _caretRelativeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "光标正下方 (下居中)" : "Caret - Bottom-Center (Below)", CaretRelativePosition.BottomCenter, isDark, accentColor));
+            _caretRelativeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "光标左下方" : "Caret - Bottom-Left", CaretRelativePosition.BottomLeft, isDark, accentColor));
+            _caretRelativeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "光标正右方 (右侧居中)" : "Caret - Right-Center", CaretRelativePosition.RightCenter, isDark, accentColor));
+            _caretRelativeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "光标正左方 (左侧居中)" : "Caret - Left-Center", CaretRelativePosition.LeftCenter, isDark, accentColor));
+            _caretRelativeCombo.SelectionChanged += (s, e) =>
+            {
+                if (_suppressEvents) return;
+                if (_caretRelativeCombo.SelectedItem is ComboBoxItem item && item.Tag is CaretRelativePosition relPos)
+                {
+                    AppSettings.Current.CaretRelativePos = relPos;
+                    AppSettings.Current.Save();
+                    OsdPlacementService.InvalidateCaretCache();
+                    try
+                    {
+                        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+                        double dpiY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+                        Point anchorScreenPt = _caretRelativeCombo.PointToScreen(new Point(0, 6));
+                        Program.ShowCaretAnchorPreview(
+                            (int)Math.Round(anchorScreenPt.X),
+                            (int)Math.Round(anchorScreenPt.Y),
+                            (int)Math.Round(20.0 * dpiY));
+                    }
+                    catch
+                    {
+                        Program.ShowImePreview(0);
+                    }
+                }
+            };
+            _caretRelativeCard = CreateControlSettingCard(
+                "\uE759", iconFont,
+                zh ? "光标周边相对方位 (跟随光标生效)" : "Caret Relative Anchor (Follow Caret)",
+                zh ? "设定小方块相对输入光标的上方、下方、上/下居中或四角方位，触碰屏幕边缘时自动翻转防遮挡" : "Anchor the mini badge above, below, centered, or at corners of the text caret (auto-flips at screen edges)",
+                _caretRelativeCombo, cardBrush, cardHoverBrush, cardStrokeBrush);
+            UpdateCaretRelativeCardState(AppSettings.Current.StatusOsdPosition);
+            content.Children.Add(_caretRelativeCard);
 
             _animStyleCombo = CreateThemedComboBox(isDark, accentColor, 196);
             _animStyleCombo.Items.Add(CreateThemedComboBoxItem(zh ? "灵动回弹 (默认)" : "Spring Pop", OsdAnimationStyle.SpringPop, isDark, accentColor));

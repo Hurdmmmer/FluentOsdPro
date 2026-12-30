@@ -89,6 +89,9 @@ namespace FluentOsdPro
         private static IntPtr _lastWarmedFg;
         private static long _lastWarmedTick = -10000L;
         private static long _caretInvalidationVersion = 1;
+        private static int _passiveMsaaMissStreak;
+        private static IntPtr _passiveFollowLastFg;
+        private static readonly uint OwnProcessId = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         private static readonly object _caretCacheLock = new object();
 
         public static long CaretInvalidationVersion => System.Threading.Interlocked.Read(ref _caretInvalidationVersion);
@@ -390,36 +393,18 @@ namespace FluentOsdPro
                         double anchorYDip = caretYPx / dpiY;
                         double anchorHDip = Math.Max(14.0, caretHeightPx / dpiY);
 
-                        double minLeft = monitorBoundsDip.Left + 8.0;
-                        double maxLeft = Math.Max(minLeft, monitorBoundsDip.Right - widthDip - 8.0);
-
-                        // Place at the Top-Right of the text caret (光标的右上角):
-                        // Horizontally starts slightly to the right of the cursor (+4 DIP),
-                        // and if the right edge of the current screen cannot fit the OSD,
-                        // automatically flip to the left side of the cursor.
-                        left = anchorXDip + 4.0;
-                        if (left + widthDip > monitorBoundsDip.Right - 8.0)
-                        {
-                            left = anchorXDip - widthDip - 8.0;
-                        }
-
-                        if (left < minLeft) left = minLeft;
-                        if (left > maxLeft) left = maxLeft;
-
-                        // Vertically sits 6 DIP ABOVE the top edge of the text caret (anchorYDip).
-                        // Flip below the caret only if the caret is near the very top edge of the screen.
-                        finalTop = anchorYDip - heightDip - 6.0;
-                        if (finalTop < monitorBoundsDip.Top + 8.0)
-                        {
-                            finalTop = anchorYDip + anchorHDip + 6.0;
-                        }
-
-                        double minTop = monitorBoundsDip.Top + 8.0;
-                        double maxTop = Math.Max(minTop, monitorBoundsDip.Bottom - taskbarBottomInsetDip - heightDip - 8.0);
-                        if (finalTop < minTop) finalTop = minTop;
-                        if (finalTop > maxTop) finalTop = maxTop;
-
-                        startTop = Math.Min(maxTop, finalTop + CursorSlideOffsetDip);
+                        ComputeCaretRelativeCoordinates(
+                            anchorXDip,
+                            anchorYDip,
+                            anchorHDip,
+                            widthDip,
+                            heightDip,
+                            monitorBoundsDip,
+                            taskbarBottomInsetDip,
+                            AppSettings.Current.CaretRelativePos,
+                            out left,
+                            out finalTop,
+                            out startTop);
                         break;
                     }
 
@@ -532,31 +517,130 @@ namespace FluentOsdPro
             double anchorYDip = anchor.YPx / dpiY;
             double anchorHDip = Math.Max(14.0, anchor.HeightPx / dpiY);
 
-            double minLeft = monitorBoundsDip.Left + 8.0;
-            double maxLeft = Math.Max(minLeft, monitorBoundsDip.Right - widthDip - 8.0);
+            ComputeCaretRelativeCoordinates(
+                anchorXDip,
+                anchorYDip,
+                anchorHDip,
+                widthDip,
+                heightDip,
+                monitorBoundsDip,
+                taskbarBottomInsetDip,
+                AppSettings.Current.CaretRelativePos,
+                out double left,
+                out double finalTop,
+                out double startTop);
 
-            double left = anchorXDip + 4.0;
-            if (left + widthDip > monitorBoundsDip.Right - 8.0)
+            return new OsdPlacement(Math.Round(left), Math.Round(finalTop), Math.Round(startTop), dpiX, dpiY);
+        }
+
+        /// <summary>
+        /// 根据用户设置的光标相对方位（右上、上居中、左上、右下、下居中、左下、正左、正右）计算浮窗坐标，
+        /// 并在贴近显示器或任务栏边缘空间不足时自动镜像翻转与安全夹持。
+        /// </summary>
+        private static void ComputeCaretRelativeCoordinates(
+            double anchorXDip,
+            double anchorYDip,
+            double anchorHDip,
+            double widthDip,
+            double heightDip,
+            Rect monitorBoundsDip,
+            double taskbarBottomInsetDip,
+            CaretRelativePosition relativePos,
+            out double left,
+            out double finalTop,
+            out double startTop)
+        {
+            const double edgeMargin = 8.0;
+            const double hCornerGap = 4.0;
+            const double hSideGap = 6.0;
+            const double vGap = 5.0;
+
+            double minLeft = monitorBoundsDip.Left + edgeMargin;
+            double maxLeft = Math.Max(minLeft, monitorBoundsDip.Right - widthDip - edgeMargin);
+            double minTop = monitorBoundsDip.Top + edgeMargin;
+            double maxTop = Math.Max(minTop, monitorBoundsDip.Bottom - taskbarBottomInsetDip - heightDip - edgeMargin);
+
+            switch (relativePos)
             {
-                left = anchorXDip - widthDip - 6.0;
+                case CaretRelativePosition.TopLeft:
+                case CaretRelativePosition.BottomLeft:
+                    left = anchorXDip - widthDip - hCornerGap;
+                    if (left < minLeft)
+                    {
+                        left = anchorXDip + hCornerGap;
+                    }
+                    break;
+
+                case CaretRelativePosition.TopCenter:
+                case CaretRelativePosition.BottomCenter:
+                    left = anchorXDip - (widthDip * 0.5) + 0.5;
+                    break;
+
+                case CaretRelativePosition.LeftCenter:
+                    left = anchorXDip - widthDip - hSideGap;
+                    if (left < minLeft)
+                    {
+                        left = anchorXDip + hSideGap;
+                    }
+                    break;
+
+                case CaretRelativePosition.RightCenter:
+                    left = anchorXDip + hSideGap;
+                    if (left > maxLeft)
+                    {
+                        left = anchorXDip - widthDip - hSideGap;
+                    }
+                    break;
+
+                case CaretRelativePosition.TopRight:
+                case CaretRelativePosition.BottomRight:
+                default:
+                    left = anchorXDip + hCornerGap;
+                    if (left > maxLeft)
+                    {
+                        left = anchorXDip - widthDip - hSideGap;
+                    }
+                    break;
             }
+
+            switch (relativePos)
+            {
+                case CaretRelativePosition.BottomRight:
+                case CaretRelativePosition.BottomCenter:
+                case CaretRelativePosition.BottomLeft:
+                    finalTop = anchorYDip + anchorHDip + vGap;
+                    if (finalTop > maxTop)
+                    {
+                        finalTop = anchorYDip - heightDip - vGap;
+                    }
+                    break;
+
+                case CaretRelativePosition.LeftCenter:
+                case CaretRelativePosition.RightCenter:
+                    finalTop = anchorYDip + ((anchorHDip - heightDip) * 0.5);
+                    break;
+
+                case CaretRelativePosition.TopRight:
+                case CaretRelativePosition.TopCenter:
+                case CaretRelativePosition.TopLeft:
+                default:
+                    finalTop = anchorYDip - heightDip - vGap;
+                    if (finalTop < minTop)
+                    {
+                        finalTop = anchorYDip + anchorHDip + vGap;
+                    }
+                    break;
+            }
+
             if (left < minLeft) left = minLeft;
             if (left > maxLeft) left = maxLeft;
-
-            // Place cleanly right above the caret (5 DIP gap); flip below only near top edge
-            double finalTop = anchorYDip - heightDip - 5.0;
-            if (finalTop < monitorBoundsDip.Top + 8.0)
-            {
-                finalTop = anchorYDip + anchorHDip + 5.0;
-            }
-
-            double minTop = monitorBoundsDip.Top + 8.0;
-            double maxTop = Math.Max(minTop, monitorBoundsDip.Bottom - taskbarBottomInsetDip - heightDip - 8.0);
             if (finalTop < minTop) finalTop = minTop;
             if (finalTop > maxTop) finalTop = maxTop;
 
-            double startTop = Math.Min(maxTop, finalTop + CursorSlideOffsetDip);
-            return new OsdPlacement(Math.Round(left), Math.Round(finalTop), Math.Round(startTop), dpiX, dpiY);
+            bool placedBelowCaret = finalTop >= (anchorYDip + (anchorHDip * 0.5));
+            startTop = placedBelowCaret
+                ? Math.Max(minTop, finalTop - CursorSlideOffsetDip)
+                : Math.Min(maxTop, finalTop + CursorSlideOffsetDip);
         }
 
         /// <summary>
@@ -621,11 +705,14 @@ namespace FluentOsdPro
         }
 
         /// <summary>
-        /// Lightweight caret-follow poll called ONLY while a passive focus badge is actively visible.
-        /// For standard Win32/MSAA/UIA apps, tracks live caret movement and detects leaving editable controls.
-        /// For auto-hooked custom GPU apps, reads shared memory without expiring on idle pauses.
+        /// 被动焦点徽章可见期间的轻量光标跟随轮询。
+        /// 当初始锚点由高精度 Win32Caret/MsaaCaret 定位时，对单帧闪烁未命中触发的 UIA 回退施加防抖粘性，避免基线差引起垂直跳动。
         /// </summary>
-        public static bool TryFollowPassiveCaret(IntPtr fg, out ExactCaretAnchor anchor, out bool leftEditableInput)
+        public static bool TryFollowPassiveCaret(
+            IntPtr fg,
+            string preferredStrategy,
+            out ExactCaretAnchor anchor,
+            out bool leftEditableInput)
         {
             anchor = default;
             leftEditableInput = false;
@@ -634,6 +721,12 @@ namespace FluentOsdPro
             {
                 leftEditableInput = true;
                 return false;
+            }
+
+            if (fg != _passiveFollowLastFg)
+            {
+                _passiveFollowLastFg = fg;
+                _passiveMsaaMissStreak = 0;
             }
 
             if (ImeHookCaretBridge.IsWindowKnownToNeedHook(fg))
@@ -648,6 +741,30 @@ namespace FluentOsdPro
 
             if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: true, isAppSwitch: false, out int cx, out int cy, out int ch, out string strategy))
             {
+                bool preferredWasExactPixelCaret =
+                    string.Equals(preferredStrategy, "Win32Caret", StringComparison.Ordinal) ||
+                    string.Equals(preferredStrategy, "MsaaCaret", StringComparison.Ordinal) ||
+                    string.Equals(preferredStrategy, "MsaaCaretPostUia", StringComparison.Ordinal);
+
+                bool currentIsExactPixelCaret =
+                    string.Equals(strategy, "Win32Caret", StringComparison.Ordinal) ||
+                    string.Equals(strategy, "MsaaCaret", StringComparison.Ordinal) ||
+                    string.Equals(strategy, "MsaaCaretPostUia", StringComparison.Ordinal);
+
+                if (currentIsExactPixelCaret)
+                {
+                    _passiveMsaaMissStreak = 0;
+                }
+                else if (preferredWasExactPixelCaret)
+                {
+                    _passiveMsaaMissStreak++;
+                    if (_passiveMsaaMissStreak <= 2)
+                    {
+                        // 保持原高精度光标坐标，忽略 1~2 帧瞬态 UIA 基线偏差，彻底消除 20~30px 来回跳变
+                        return false;
+                    }
+                }
+
                 anchor = new ExactCaretAnchor(fg, cx, cy, ch, strategy);
                 return true;
             }
@@ -686,7 +803,9 @@ namespace FluentOsdPro
                         if (string.Equals(className, "Progman", StringComparison.OrdinalIgnoreCase) ||
                             string.Equals(className, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
                             string.Equals(className, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase))
+                            string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                            className.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                            className.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             return true;
                         }
@@ -1056,6 +1175,29 @@ namespace FluentOsdPro
         private static bool ShouldAutoAttachImeHookForWindow(IntPtr fg, string fgClassName)
         {
             if (fg == IntPtr.Zero || string.IsNullOrEmpty(fgClassName))
+            {
+                return false;
+            }
+
+            // 跳过本程序自身窗口（如设置控制台）
+            GetWindowThreadProcessId(fg, out uint fgPid);
+            if (fgPid == 0 || fgPid == OwnProcessId)
+            {
+                return false;
+            }
+
+            // 排除桌面、任务栏、Windows Shell XAML 岛以及 Qt/Win32 临时悬浮菜单窗口，防止无效探测与日志刷屏
+            if (string.Equals(fgClassName, "Progman", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "#32768", StringComparison.OrdinalIgnoreCase) ||
+                fgClassName.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                fgClassName.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("ToolSaveBits", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("PopupSaveBits", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fgClassName.IndexOf("snip-overlay", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return false;
             }
