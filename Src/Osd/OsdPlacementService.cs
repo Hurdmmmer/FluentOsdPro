@@ -669,22 +669,8 @@ namespace FluentOsdPro
                     finalTop = anchorYDip + anchorHDip + vGap;
                     if (finalTop > maxTop)
                     {
-                        // 紧贴任务栏的最底行放不下正下方时，右下/左下优先侧移至光标外侧齐平（从 anchorRight/anchorLeft 外边缘起算），
-                        // 避免违背用户下侧习惯突然跳到上方；仅当同侧无空间或下居中模式时才镜像翻到上方
-                        if (relativePos == CaretRelativePosition.BottomRight && (anchorRightDip + hSideGap) <= maxLeft)
-                        {
-                            left = anchorRightDip + hSideGap;
-                            finalTop = Math.Min(maxTop, anchorYDip + ((anchorHDip - heightDip) * 0.5));
-                        }
-                        else if (relativePos == CaretRelativePosition.BottomLeft && (anchorXDip - widthDip - hSideGap) >= minLeft)
-                        {
-                            left = anchorXDip - widthDip - hSideGap;
-                            finalTop = Math.Min(maxTop, anchorYDip + ((anchorHDip - heightDip) * 0.5));
-                        }
-                        else
-                        {
-                            finalTop = anchorYDip - heightDip - vGap;
-                        }
+                        // 下方贴近任务栏或屏幕底边空间不足时，与上方方位对称直接镜像翻转至光标上方
+                        finalTop = anchorYDip - heightDip - vGap;
                     }
                     break;
 
