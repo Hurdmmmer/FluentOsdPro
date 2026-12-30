@@ -312,6 +312,7 @@ namespace FluentOsdPro
         private static string _lastFocusBadgeStrategy = string.Empty;
         private static long _lastFocusBadgeShownTick = -10000L;
         private static int _focusBadgeMouseWaitRetries;
+        private static int _focusBadgeLeaveVerifyStreak;
         private static string _pendingFocusBadgeTrigger = string.Empty;
         private static int _focusBadgeProbeSeq;
 
@@ -1292,10 +1293,14 @@ namespace FluentOsdPro
                 return;
             }
 
-            // Snappy macOS-style click-settle delay (mouse-up guard handles long clicks separately)
-            int delayMs = isForegroundSwitch ? 90 : (isTitleChange ? 80 : 60);
+            // 标题变动（如 IDEA 切标签页）给予 130ms 布局稳定期，避免首帧重绘采集窗口顶部脏坐标
+            int delayMs = isForegroundSwitch ? 90 : (isTitleChange ? 130 : 60);
             _pendingFocusBadgeTrigger = trigger;
             _focusBadgeMouseWaitRetries = 0;
+            if (isForegroundSwitch)
+            {
+                _focusBadgeLeaveVerifyStreak = 0;
+            }
             _focusCaretBadgeTimer.Stop();
             _focusCaretBadgeTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
             _focusCaretBadgeTimer.Start();
@@ -1389,6 +1394,7 @@ namespace FluentOsdPro
             _lastFocusBadgeCaretY = anchor.YPx;
             _lastFocusBadgeStrategy = anchor.Strategy ?? string.Empty;
             _lastFocusBadgeShownTick = MonotonicTickMs();
+            _focusBadgeLeaveVerifyStreak = 0;
         }
 
         public static void StartPassiveCaretFollow()
@@ -1637,10 +1643,29 @@ namespace FluentOsdPro
 
                         if (!found)
                         {
-                            // Deterministic Leave-Input state transition:
-                            // When focus moves onto a non-editable control (e.g. Feishu chat list, browser link, file list),
-                            // reset _wasInEditableInput, invalidate any ImeHook window cache on explicit focus change,
-                            // and hide any lingering passive caret badge immediately.
+                            // 标准光标通道在同一窗口编辑态内偶发闪烁灭帧或瞬态焦点抖动时，执行 110ms 复核避免 270ms 周期反复闪断重弹；
+                            // 钩子通道（Kero/Arke IMR 协议明确返回 0）与切换窗口不等待，立即隐藏复位
+                            bool shouldVerifyLeaveOnce =
+                                !isAppSwitch &&
+                                fg == _lastFocusBadgeFg &&
+                                _wasInEditableInput &&
+                                !ImeHookCaretBridge.IsWindowKnownToNeedHook(fg) &&
+                                _focusBadgeLeaveVerifyStreak == 0;
+
+                            if (shouldVerifyLeaveOnce)
+                            {
+                                _focusBadgeLeaveVerifyStreak = 1;
+                                if (_focusCaretBadgeTimer != null)
+                                {
+                                    _pendingFocusBadgeTrigger = trigger;
+                                    _focusCaretBadgeTimer.Stop();
+                                    _focusCaretBadgeTimer.Interval = TimeSpan.FromMilliseconds(110);
+                                    _focusCaretBadgeTimer.Start();
+                                }
+                                return;
+                            }
+
+                            _focusBadgeLeaveVerifyStreak = 0;
                             _statusOsdWindow?.HidePassiveFocusBadgeNow("LeftEditableInput");
                             if (!isAppSwitch && string.Equals(trigger, "EVENT_OBJECT_FOCUS", StringComparison.Ordinal))
                             {
@@ -1654,6 +1679,7 @@ namespace FluentOsdPro
                             return;
                         }
 
+                        _focusBadgeLeaveVerifyStreak = 0;
                         long now = MonotonicTickMs();
                         string liveTitle = NormalizeWindowTitleForTabSwitch(GetWindowTitleSafe(fg));
                         bool isNewWindow = fg != _lastFocusBadgeFg || isAppSwitch;
@@ -1671,16 +1697,20 @@ namespace FluentOsdPro
                                                    (dx >= 48 || dy >= 48);
 
                         if (!isNewWindow && isNewTabOrFile && !isReEnteringInput && !isDifferentInputBox &&
-                            ((now - _lastTypingKeystrokeTick) < 3000 ||
-                             (dx < 16 && dy < 16 && (now - _lastFocusBadgeShownTick) < 8000)))
+                            ((now - _lastTypingKeystrokeTick) < 3000 || (dx < 16 && dy < 16)))
                         {
-                            // 同一窗口且光标几乎未动时的标题动态刷新（如聊天未读、IDE 状态栏、流式输出）不重复弹出徽章
+                            // 同一窗口且光标几乎未动时的标题动态刷新（如 IDE 状态/分支更新、未读计数、流式输出）不重复弹出徽章
                             _lastFocusBadgeTitle = liveTitle;
+                            _lastFocusBadgeCaretX = anchor.XPx;
+                            _lastFocusBadgeCaretY = anchor.YPx;
                             return;
                         }
 
                         if (!isNewWindow && !isNewTabOrFile && !isReEnteringInput && !isDifferentInputBox)
                         {
+                            _lastFocusBadgeCaretX = anchor.XPx;
+                            _lastFocusBadgeCaretY = anchor.YPx;
+                            _lastFocusBadgeStrategy = anchor.Strategy ?? string.Empty;
                             LogInfo("[FocusBadge] Skipped same-context (HWND=" + fg + ", pos=" + anchor.XPx + "," + anchor.YPx + ", via=" + anchor.Strategy + ", trigger=" + trigger + ")");
                             return;
                         }

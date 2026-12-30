@@ -6,16 +6,28 @@
 #include <stdint.h>
 
 static const wchar_t* kSharedMapName = L"Local\\FluentOsdPro_ImeCaret_v1";
+static const wchar_t* kProbeAckEventName = L"Local\\FluentOsdPro_ImeProbeAck_v1";
+static const wchar_t* kProbeCaretMsgName = L"FluentOsdPro_ProbeCaret_v1";
 
-static const LONG kProtoHasImc       = 0x01;
-static const LONG kProtoTsfDisabled  = 0x02;
-static const LONG kProtoTsfEmptyCtx  = 0x04;
-static const LONG kProtoTsfReadOnly  = 0x08;
-static const LONG kProtoTsfNoLayout  = 0x10;
-static const LONG kProtoHasTsfFocus  = 0x20;
+static const LONG kProtoHasImc        = 0x01;
+static const LONG kProtoTsfDisabled   = 0x02;
+static const LONG kProtoTsfEmptyCtx   = 0x04;
+static const LONG kProtoTsfReadOnly   = 0x08;
+static const LONG kProtoTsfNoLayout   = 0x10;
+static const LONG kProtoHasTsfFocus   = 0x20;
 static const LONG kProtoTsfTransitory = 0x40;
+static const LONG kProtoImrSupported  = 0x80;
+static const LONG kProtoImrHit        = 0x100;
+
+static const LONG kProbeResultNone        = 0;
+static const LONG kProbeResultHit         = 1;
+static const LONG kProbeResultInvalidated = 2;
+static const LONG kProbeResultNoSignal    = 3;
 
 #pragma pack(push, 4)
+/// <summary>
+/// 跨进程低完整性共享内存快照（V4），用于在钩子线程与主控进程间原子传递光标矩形与协议状态。
+/// </summary>
 struct ImeHookSharedState
 {
     volatile LONG Seq;
@@ -30,12 +42,12 @@ struct ImeHookSharedState
     LONG RelY;
     LONG WinWidth;
     LONG WinHeight;
-    LONG SourceKind;         // 1 = ImmCompositionWindow, 2 = ImmCandidateWindow, 3 = LocalCaret, 4 = TsfGetTextExt
+    LONG SourceKind;         // 1 = ImmCompositionWindow, 2 = ImmCandidateWindow, 3 = LocalCaret, 4 = TsfGetTextExt, 5 = ImrQueryCharPos
     LONG LastCompStyle;
     LONG LastMsg;
     LONG LastWParam;
-    LONG ImeActive;          // 1 = active explicit IME/TSF position, 0 = invalidated/unbound
-    LONG ProtocolFlags;      // 位掩码：kProtoHasImc / kProtoTsfDisabled / kProtoTsfEmptyCtx / kProtoTsfReadOnly / kProtoTsfNoLayout / kProtoHasTsfFocus / kProtoTsfTransitory
+    LONG ImeActive;          // 1 = 存在有效光标, 0 = 已失效或离开可编辑区
+    LONG ProtocolFlags;      // 协议诊断位掩码
     ULONG64 LastSampleTickMs;
     ULONG64 LastImeSampleTickMs;
     volatile LONG TotalEvents;
@@ -44,28 +56,34 @@ struct ImeHookSharedState
     volatile LONG ImmCtxNulls;
     volatile LONG InvalidationGen;
     volatile LONG SampleHits;
+    volatile LONG ProbeAckToken;
+    LONG ProbeResultCode;
 };
 #pragma pack(pop)
 
-// Hook handles are owned solely by the controller process (FluentOsdPro.exe);
-// CallNextHookEx ignores its first parameter on modern Windows, avoiding any shared PE section.
 static HHOOK g_callWndHook = NULL;
 static HHOOK g_getMsgHook = NULL;
 static HINSTANCE g_hInst = NULL;
 static HANDLE g_hMap = NULL;
+static HANDLE g_hProbeAckEvent = NULL;
+static UINT g_probeCaretMsg = 0;
 static ImeHookSharedState* g_shared = NULL;
+
 static ULONGLONG g_lastImeSampleTick = 0;
 static ULONGLONG g_lastStateCheckTick = 0;
-static ULONGLONG g_lastTsfSampleTick = 0;
+static ULONGLONG g_lastDeferredSampleTick = 0;
 static ULONGLONG g_lastImmPosPushTick = 0;
 static ULONGLONG g_lastConfirmedSampleTick = 0;
 static HWND g_lastImmPushRootHwnd = NULL;
-static bool g_pendingPostInputTsf = false;
+static HWND g_imrSupportedRootHwnd = NULL;
+static HWND g_imrSupportedChildHwnd = NULL;
+static bool g_pendingPostInputSample = false;
 static bool g_postInputFollowUpArmed = false;
 static HWND g_pendingPostInputHwnd = NULL;
 static UINT g_pendingPostInputMsg = 0;
 static ULONGLONG g_pendingPostInputTick = 0;
-static POINT g_lastTsfSamplePt = { -1, -1 };
+static POINT g_lastSamplePt = { -1, -1 };
+static bool g_inImrQuery = false;
 
 typedef HRESULT (WINAPI *PFN_TF_GetThreadMgr)(ITfThreadMgr **pptim);
 
@@ -108,8 +126,8 @@ static bool QueryTsfCompartmentFlag(IUnknown* pUnknown, REFGUID rguid)
 }
 
 /// <summary>
-/// 严格同步只读的 TSF 编辑会话，在消息处理完成后安全读取 ITfContextView::GetTextExt 完整 2D 光标矩形，
-/// 自动校验 TS_SD_READONLY 只读态、TS_SS_TRANSITORY（CUAS 兼容层标记）、折叠选区至光标端点并识别 TF_E_NOLAYOUT 延迟布局态。
+/// 严格同步只读的 TSF 编辑会话，读取真实 TSF 文档的 ITfContextView::GetTextExt 光标矩形，
+/// 并识别只读状态、CUAS 过渡兼容层标记（TS_SS_TRANSITORY）及延迟布局状态。
 /// </summary>
 class CSyncTsfCaretEditSession final : public ITfEditSession
 {
@@ -180,6 +198,11 @@ public:
             }
         }
 
+        if (m_transitory)
+        {
+            return S_OK;
+        }
+
         ITfContextView* pView = NULL;
         HRESULT hr = m_pContext->GetActiveView(&pView);
         if (FAILED(hr) || pView == NULL)
@@ -192,7 +215,6 @@ public:
         hr = m_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched);
         if (SUCCEEDED(hr) && fetched > 0 && sel.range != NULL)
         {
-            // 折叠选区副本至活动端点，避免选中整行/整段文本时返回大块选区框而非精确光标矩形
             ITfRange* pTargetRange = sel.range;
             ITfRange* pCloned = NULL;
             if (SUCCEEDED(sel.range->Clone(&pCloned)) && pCloned != NULL)
@@ -220,7 +242,6 @@ public:
             {
                 LONG w = rc.right - rc.left;
                 LONG h = rc.bottom - rc.top;
-                // 仅接受真实光标或单字符块级外框，过滤异常宽大面板或列表整行矩形
                 if (h >= 6 && h <= 120 && w >= 0 && w <= 140)
                 {
                     m_rc = rc;
@@ -254,8 +275,21 @@ private:
     bool m_transitory;
 };
 
+/// <summary>
+/// 初始化跨进程共享内存映射与按需探测消息/回执事件句柄。
+/// </summary>
 static ImeHookSharedState* EnsureSharedState()
 {
+    if (g_probeCaretMsg == 0)
+    {
+        g_probeCaretMsg = RegisterWindowMessageW(kProbeCaretMsgName);
+    }
+
+    if (g_hProbeAckEvent == NULL)
+    {
+        g_hProbeAckEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, kProbeAckEventName);
+    }
+
     if (g_shared != NULL)
     {
         return g_shared;
@@ -279,6 +313,9 @@ static ImeHookSharedState* EnsureSharedState()
     return g_shared;
 }
 
+/// <summary>
+/// 卸载时释放共享内存与事件句柄。
+/// </summary>
 static void CloseSharedState()
 {
     if (g_shared != NULL)
@@ -291,8 +328,16 @@ static void CloseSharedState()
         CloseHandle(g_hMap);
         g_hMap = NULL;
     }
+    if (g_hProbeAckEvent != NULL)
+    {
+        CloseHandle(g_hProbeAckEvent);
+        g_hProbeAckEvent = NULL;
+    }
 }
 
+/// <summary>
+/// 判断消息是否属于显式 IME 位置推送事件。
+/// </summary>
 static bool IsExplicitImePosPush(UINT msg, WPARAM wParam)
 {
     if (msg == WM_IME_NOTIFY)
@@ -305,6 +350,9 @@ static bool IsExplicitImePosPush(UINT msg, WPARAM wParam)
            msg == WM_IME_COMPOSITION;
 }
 
+/// <summary>
+/// 判断消息是否属于可能改变输入焦点或光标位置的交互事件。
+/// </summary>
 static bool IsImeContextVerifyMessage(UINT msg)
 {
     return msg == WM_IME_SETCONTEXT ||
@@ -313,6 +361,9 @@ static bool IsImeContextVerifyMessage(UINT msg)
            msg == WM_SETFOCUS;
 }
 
+/// <summary>
+/// 判断虚拟键码是否为纯修饰键，避免切换输入法快捷键误触发采样。
+/// </summary>
 static bool IsModifierOnlyVirtualKey(WPARAM vk)
 {
     return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
@@ -326,6 +377,9 @@ static bool IsRelevantMessage(UINT msg, WPARAM wParam)
     return IsExplicitImePosPush(msg, wParam) || IsImeContextVerifyMessage(msg);
 }
 
+/// <summary>
+/// 校验屏幕坐标是否落在目标顶层窗口有效可视范围内且非伪造的左上角原点。
+/// </summary>
 static bool IsPointReasonableInWindow(int x, int y, const RECT& rootRect)
 {
     if (x < rootRect.left - 8 || x > rootRect.right + 8 ||
@@ -343,66 +397,237 @@ static bool IsPointReasonableInWindow(int x, int y, const RECT& rootRect)
     return true;
 }
 
+/// <summary>
+/// 解析消息对应的顶层窗口句柄、实际输入宿主句柄（优先当前线程同根焦点子窗口）及窗口屏幕矩形。
+/// </summary>
 static bool ResolveTargetWindow(HWND msgHwnd, HWND* outTargetHwnd, HWND* outRootHwnd, RECT* outRootRect)
 {
-    HWND candidate = msgHwnd;
-    if (candidate != NULL && IsWindow(candidate))
+    HWND root = NULL;
+    HWND candidate = NULL;
+
+    if (msgHwnd != NULL && IsWindow(msgHwnd))
     {
-        HWND root = GetAncestor(candidate, GA_ROOT);
+        HWND r = GetAncestor(msgHwnd, GA_ROOT);
+        if (r == NULL)
+        {
+            r = msgHwnd;
+        }
+        RECT rc = { 0, 0, 0, 0 };
+        if (GetWindowRect(r, &rc) && (rc.right - rc.left) >= 80 && (rc.bottom - rc.top) >= 60)
+        {
+            root = r;
+            candidate = msgHwnd;
+            *outRootRect = rc;
+        }
+    }
+
+    HWND focused = GetFocus();
+    if (focused != NULL && IsWindow(focused))
+    {
+        HWND focusedRoot = GetAncestor(focused, GA_ROOT);
+        if (focusedRoot == NULL)
+        {
+            focusedRoot = focused;
+        }
+
         if (root == NULL)
         {
-            root = candidate;
+            RECT rc = { 0, 0, 0, 0 };
+            if (GetWindowRect(focusedRoot, &rc) && (rc.right - rc.left) >= 80 && (rc.bottom - rc.top) >= 60)
+            {
+                root = focusedRoot;
+                candidate = focused;
+                *outRootRect = rc;
+            }
         }
-        RECT r = { 0, 0, 0, 0 };
-        if (GetWindowRect(root, &r) && (r.right - r.left) >= 80 && (r.bottom - r.top) >= 60)
+        else if (focusedRoot == root && candidate == root && focused != root)
         {
-            *outTargetHwnd = candidate;
-            *outRootHwnd = root;
-            *outRootRect = r;
-            return true;
+            // 顶层外壳窗口收到探测/激活消息时，下沉到当前真正持有键盘焦点的子画布（如 MyGoSurface）
+            candidate = focused;
         }
     }
 
-    // Windows frequently delivers WM_IME_NOTIFY (IMN_SETCOMPOSITIONWINDOW) to the thread's
-    // hidden 0x0 default "IME" window. Resolve it to the thread's actual focused/active window.
-    HWND focused = GetFocus();
-    if (focused == NULL || !IsWindow(focused))
-    {
-        focused = GetActiveWindow();
-    }
-    if (focused == NULL || !IsWindow(focused))
-    {
-        return false;
-    }
-
-    HWND root = GetAncestor(focused, GA_ROOT);
     if (root == NULL)
     {
-        root = focused;
-    }
-    RECT r = { 0, 0, 0, 0 };
-    if (!GetWindowRect(root, &r) || (r.right - r.left) < 80 || (r.bottom - r.top) < 60)
-    {
-        return false;
+        HWND active = GetActiveWindow();
+        if (active == NULL || !IsWindow(active))
+        {
+            return false;
+        }
+        HWND activeRoot = GetAncestor(active, GA_ROOT);
+        if (activeRoot == NULL)
+        {
+            activeRoot = active;
+        }
+        RECT rc = { 0, 0, 0, 0 };
+        if (!GetWindowRect(activeRoot, &rc) || (rc.right - rc.left) < 80 || (rc.bottom - rc.top) < 60)
+        {
+            return false;
+        }
+        root = activeRoot;
+        candidate = active;
+        *outRootRect = rc;
     }
 
-    *outTargetHwnd = focused;
+    *outTargetHwnd = (candidate != NULL && IsWindow(candidate)) ? candidate : root;
     *outRootHwnd = root;
-    *outRootRect = r;
     return true;
 }
 
+/// <summary>
+/// 收集与当前输入线程归属一致的候选窗口句柄（按焦点子窗、上次命中子窗、顶层窗、可见同线程子画布排序）。
+/// </summary>
+static int CollectImrCandidateWindows(HWND targetHwnd, HWND rootHwnd, HWND outList[6])
+{
+    int count = 0;
+    DWORD curTid = GetCurrentThreadId();
+
+    auto appendUnique = [&](HWND h)
+    {
+        if (h == NULL || !IsWindow(h) || count >= 6)
+        {
+            return;
+        }
+        if (GetWindowThreadProcessId(h, NULL) != curTid)
+        {
+            return;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            if (outList[i] == h)
+            {
+                return;
+            }
+        }
+        outList[count++] = h;
+    };
+
+    appendUnique(targetHwnd);
+    if (g_imrSupportedRootHwnd == rootHwnd && g_imrSupportedChildHwnd != NULL)
+    {
+        appendUnique(g_imrSupportedChildHwnd);
+    }
+    appendUnique(rootHwnd);
+
+    // 仅遍历前若干个同线程可见子窗口，覆盖未聚焦子画布但由子画布承接 WM_IME_REQUEST 的架构
+    HWND child = GetWindow(rootHwnd, GW_CHILD);
+    int scanned = 0;
+    while (child != NULL && scanned < 8 && count < 6)
+    {
+        if (IsWindowVisible(child))
+        {
+            appendUnique(child);
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+        scanned++;
+    }
+
+    return count;
+}
+
+/// <summary>
+/// 在顶层消息泵边界安全向目标窗口发送标准 WM_IME_REQUEST(IMR_QUERYCHARPOSITION) 同步查询实时光标矩形。
+/// </summary>
+static bool TryQueryImrCharPositionNoSeh(
+    HWND targetHwnd,
+    HWND rootHwnd,
+    const RECT& rootRect,
+    HWND* outActualTarget,
+    POINT* outPt,
+    LONG* outHeight)
+{
+    if (g_inImrQuery)
+    {
+        return false;
+    }
+
+    g_inImrQuery = true;
+    bool hit = false;
+
+    HWND candidates[6] = {};
+    int count = CollectImrCandidateWindows(targetHwnd, rootHwnd, candidates);
+    for (int i = 0; i < count; i++)
+    {
+        HWND h = candidates[i];
+        IMECHARPOSITION icp = {};
+        icp.dwSize = sizeof(IMECHARPOSITION);
+        icp.dwCharPos = 0;
+
+        LRESULT res = SendMessageW(h, WM_IME_REQUEST, IMR_QUERYCHARPOSITION, reinterpret_cast<LPARAM>(&icp));
+        if (res != 0 && (icp.pt.x != 0 || icp.pt.y != 0) &&
+            IsPointReasonableInWindow(icp.pt.x, icp.pt.y, rootRect))
+        {
+            *outActualTarget = h;
+            outPt->x = icp.pt.x;
+            outPt->y = icp.pt.y;
+            LONG lineH = static_cast<LONG>(icp.cLineHeight);
+            *outHeight = (lineH >= 6 && lineH <= 120) ? lineH : 22;
+            hit = true;
+            break;
+        }
+    }
+
+    g_inImrQuery = false;
+    return hit;
+}
+
+/// <summary>
+/// 带 SEH 异常隔离的 WM_IME_REQUEST(IMR_QUERYCHARPOSITION) 光标查询包装器。
+/// </summary>
+static bool TryQueryImrCharPositionSafe(
+    HWND targetHwnd,
+    HWND rootHwnd,
+    const RECT& rootRect,
+    HWND* outActualTarget,
+    POINT* outPt,
+    LONG* outHeight)
+{
+    __try
+    {
+        return TryQueryImrCharPositionNoSeh(targetHwnd, rootHwnd, rootRect, outActualTarget, outPt, outHeight);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        g_inImrQuery = false;
+        return false;
+    }
+}
+
+/// <summary>
+/// 检查真实输入宿主窗口（不回退至顶层外壳窗口）是否关联了活动 HIMC。
+/// </summary>
+static bool QueryDirectImcActive(HWND targetHwnd, HWND rootHwnd)
+{
+    HWND imcCheckHwnd = targetHwnd;
+    if (imcCheckHwnd == rootHwnd && g_imrSupportedRootHwnd == rootHwnd &&
+        g_imrSupportedChildHwnd != NULL && IsWindow(g_imrSupportedChildHwnd))
+    {
+        imcCheckHwnd = g_imrSupportedChildHwnd;
+    }
+
+    HIMC hImc = ImmGetContext(imcCheckHwnd);
+    if (hImc != NULL)
+    {
+        ImmReleaseContext(imcCheckHwnd, hImc);
+        return true;
+    }
+    return false;
+}
+
+/// <summary>
+/// 将共享内存中的当前光标缓存标记为协议级失效，并递增失效代次通知主控端清除缓存。
+/// </summary>
 static void InvalidateSharedCaret(ImeHookSharedState* shared, HWND rootHwnd, UINT msg, WPARAM wParam, LONG protocolFlags)
 {
     InterlockedIncrement(&shared->ImmCtxNulls);
-    g_lastTsfSamplePt.x = -1;
-    g_lastTsfSamplePt.y = -1;
+    g_lastSamplePt.x = -1;
+    g_lastSamplePt.y = -1;
     g_lastConfirmedSampleTick = 0;
 
     LONG seq = shared->Seq;
     InterlockedExchange(&shared->Seq, (seq | 1));
 
-    shared->Version = 3;
+    shared->Version = 4;
     shared->TargetHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(rootHwnd));
     shared->SourceKind = 0;
     shared->ImeActive = 0;
@@ -410,11 +635,15 @@ static void InvalidateSharedCaret(ImeHookSharedState* shared, HWND rootHwnd, UIN
     shared->ProtocolFlags = protocolFlags;
     shared->LastMsg = static_cast<LONG>(msg);
     shared->LastWParam = static_cast<LONG>(wParam);
+    shared->ProbeResultCode = kProbeResultInvalidated;
 
     InterlockedIncrement(&shared->InvalidationGen);
     InterlockedExchange(&shared->Seq, (seq | 1) + 1);
 }
 
+/// <summary>
+/// 读取原生 TSF 文档上下文光标位置，明确排除 CUAS 合成的 TS_SS_TRANSITORY 过渡壳以防旧坐标回声。
+/// </summary>
 static bool TrySampleTsfCaretNoSeh(
     const RECT& rootRect,
     bool hasImc,
@@ -423,12 +652,15 @@ static bool TrySampleTsfCaretNoSeh(
     LONG* outHeight,
     LONG* outProtocolFlags)
 {
-    LONG pf = hasImc ? kProtoHasImc : 0;
+    LONG pf = *outProtocolFlags;
+    if (hasImc)
+    {
+        pf |= kProtoHasImc;
+    }
     *outWidth = 0;
     *outHeight = 22;
     *outProtocolFlags = pf;
 
-    // 仅在目标进程自身已加载 msctf.dll 时探测，绝不强行给非 TSF 应用加载框架
     HMODULE hMsctf = GetModuleHandleW(L"msctf.dll");
     if (hMsctf == NULL)
     {
@@ -448,7 +680,6 @@ static bool TrySampleTsfCaretNoSeh(
         return false;
     }
 
-    // 线程级 TSF 官方禁用/空上下文检查（与微软拼音/搜狗采用完全同一套协议开关）
     if (QueryTsfCompartmentFlag(pThreadMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED))
     {
         pf |= kProtoTsfDisabled;
@@ -481,7 +712,6 @@ static bool TrySampleTsfCaretNoSeh(
         return false;
     }
 
-    // 上下文级 TSF 官方禁用/空上下文检查
     if (QueryTsfCompartmentFlag(pContext, GUID_COMPARTMENT_KEYBOARD_DISABLED))
     {
         pf |= kProtoTsfDisabled;
@@ -532,9 +762,11 @@ static bool TrySampleTsfCaretNoSeh(
             {
                 if (pSession->IsTransitory())
                 {
+                    // TS_SS_TRANSITORY 属于 CUAS 为 IMM32 合成的过渡壳，严禁作为独立 TSF 坐标源续命
                     pf |= kProtoTsfTransitory;
+                    pf &= ~kProtoHasTsfFocus;
                 }
-                if (pSession->IsReadOnly())
+                else if (pSession->IsReadOnly())
                 {
                     pf |= kProtoTsfReadOnly;
                     pf &= ~kProtoHasTsfFocus;
@@ -542,12 +774,6 @@ static bool TrySampleTsfCaretNoSeh(
                 else if (pSession->IsNoLayout())
                 {
                     pf |= kProtoTsfNoLayout;
-                }
-                else if (!hasImc && pSession->IsTransitory())
-                {
-                    // TS_SS_TRANSITORY 表示该上下文是 Windows CUAS 为旧版 IMM32 合成的过渡壳子，
-                    // 叠加 ImmGetContext == NULL 说明应用已显式调用 ImmAssociateContext(NULL) 禁用 IME，严禁采信残存坐标
-                    pf &= ~kProtoHasTsfFocus;
                 }
                 else if (pSession->GetResultRect(&rc) && IsPointReasonableInWindow(rc.left, rc.top, rootRect))
                 {
@@ -563,7 +789,6 @@ static bool TrySampleTsfCaretNoSeh(
             pSession->Release();
         }
 
-        // 成对释放激活引用计数，确保不改变宿主线程原有 TSF 状态
         pThreadMgr->Deactivate();
     }
 
@@ -590,11 +815,17 @@ static bool TrySampleTsfCaretSafe(
     {
         *outWidth = 0;
         *outHeight = 22;
-        *outProtocolFlags = hasImc ? kProtoHasImc : 0;
+        if (hasImc)
+        {
+            *outProtocolFlags |= kProtoHasImc;
+        }
         return false;
     }
 }
 
+/// <summary>
+/// 原子写入有效光标采样结果至共享内存。
+/// </summary>
 static void WriteSharedCaretSample(
     ImeHookSharedState* shared,
     HWND rootHwnd,
@@ -623,7 +854,7 @@ static void WriteSharedCaretSample(
     LONG seq = shared->Seq;
     InterlockedExchange(&shared->Seq, (seq | 1));
 
-    shared->Version = 3;
+    shared->Version = 4;
     shared->TargetHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(rootHwnd));
     shared->SourceHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(targetHwnd));
     shared->ScreenX = screenPt.x;
@@ -639,87 +870,145 @@ static void WriteSharedCaretSample(
     shared->ProtocolFlags = protocolFlags;
     shared->LastSampleTickMs = now;
     shared->LastImeSampleTickMs = now;
+    shared->ProbeResultCode = kProbeResultHit;
 
     InterlockedIncrement(&shared->SampleHits);
     InterlockedExchange(&shared->Seq, (seq | 1) + 1);
 }
 
 /// <summary>
-/// 在输入/焦点消息被窗口过程 DispatchMessage 处理完成后的安全泵边界执行只读 TSF 协议判定与 2D 光标采样。
-/// 严格依据 TSF Compartment 禁用位、TS_SD_READONLY、TS_SS_TRANSITORY 与 IMM32 上下文开关裁决，杜绝启发式距离补丁。
+/// 完成主控端异步探测令牌回执并唤醒等待事件。
 /// </summary>
-static void ExecuteDeferredTsfSample(HWND fallbackHwnd, UINT triggerMsg, bool isFollowUpRetry)
+static void CompleteProbeAck(ImeHookSharedState* shared, LONG probeToken, LONG resultCode)
+{
+    if (shared == NULL || probeToken == 0)
+    {
+        return;
+    }
+
+    shared->ProbeResultCode = resultCode;
+    InterlockedExchange(&shared->ProbeAckToken, probeToken);
+    if (g_hProbeAckEvent != NULL)
+    {
+        SetEvent(g_hProbeAckEvent);
+    }
+}
+
+/// <summary>
+/// 在顶层消息泵边界执行零重入的协议级光标采样：
+/// 第一优先级直查标准 WM_IME_REQUEST(IMR_QUERYCHARPOSITION)，第二优先级采样非过渡态原生 TSF。
+/// </summary>
+static void ExecuteDeferredCaretSample(
+    HWND fallbackHwnd,
+    UINT triggerMsg,
+    bool isFollowUpRetry,
+    bool isExplicitProbe,
+    LONG probeToken)
 {
     ULONGLONG now = GetTickCount64();
-    if ((now - g_lastImmPosPushTick) < 300)
-    {
-        g_postInputFollowUpArmed = false;
-        return;
-    }
-    if ((now - g_lastTsfSampleTick) < 16)
-    {
-        return;
-    }
-    g_lastTsfSampleTick = now;
-
     ImeHookSharedState* shared = EnsureSharedState();
     if (shared == NULL)
     {
         return;
     }
 
+    if (!isExplicitProbe)
+    {
+        if ((now - g_lastImmPosPushTick) < 250)
+        {
+            g_postInputFollowUpArmed = false;
+            return;
+        }
+        if ((now - g_lastDeferredSampleTick) < 16)
+        {
+            return;
+        }
+    }
+    g_lastDeferredSampleTick = now;
+
     HWND targetHwnd = NULL;
     HWND rootHwnd = NULL;
     RECT rootRect = { 0, 0, 0, 0 };
     if (!ResolveTargetWindow(fallbackHwnd, &targetHwnd, &rootHwnd, &rootRect))
     {
+        CompleteProbeAck(shared, probeToken, kProbeResultNoSignal);
         return;
     }
 
-    HIMC hImc = ImmGetContext(targetHwnd);
-    HWND imcOwner = targetHwnd;
-    if (hImc == NULL && rootHwnd != targetHwnd)
+    bool knownImrRoot = (g_imrSupportedRootHwnd == rootHwnd);
+    bool hasImc = QueryDirectImcActive(targetHwnd, rootHwnd);
+    LONG pf = hasImc ? kProtoHasImc : 0;
+    if (knownImrRoot)
     {
-        hImc = ImmGetContext(rootHwnd);
-        imcOwner = rootHwnd;
-    }
-    bool hasImc = (hImc != NULL);
-    if (hImc != NULL)
-    {
-        ImmReleaseContext(imcOwner, hImc);
+        pf |= kProtoImrSupported;
     }
 
-    // 对已知依赖 IMM32 推流的窗口，一旦 ImmGetContext 变为 NULL（应用显式调用 ImmAssociateContext(NULL) 关闭 IME），
-    // 按协议立即判定离开可编辑区并作废缓存，绝不穿透读取 CUAS 残存矩形
+    // 1. 第一优先级：通过标准 WM_IME_REQUEST(IMR_QUERYCHARPOSITION) 直接向目标窗口过程询问实时光标
+    HWND actualImrTarget = targetHwnd;
+    POINT imrPt = { 0, 0 };
+    LONG imrH = 22;
+    if (TryQueryImrCharPositionSafe(targetHwnd, rootHwnd, rootRect, &actualImrTarget, &imrPt, &imrH))
+    {
+        g_imrSupportedRootHwnd = rootHwnd;
+        g_imrSupportedChildHwnd = (actualImrTarget != rootHwnd) ? actualImrTarget : NULL;
+        hasImc = QueryDirectImcActive(actualImrTarget, rootHwnd);
+        pf = (hasImc ? kProtoHasImc : 0) | kProtoImrSupported | kProtoImrHit;
+
+        bool moved = (g_lastSamplePt.x != imrPt.x || g_lastSamplePt.y != imrPt.y);
+        g_lastSamplePt = imrPt;
+        g_lastConfirmedSampleTick = now;
+
+        InterlockedIncrement(&shared->ExplicitPosUpdates);
+        WriteSharedCaretSample(shared, rootHwnd, actualImrTarget, rootRect, imrPt, 0, imrH, 5, pf, triggerMsg, 0, 0, now);
+
+        if (moved || isFollowUpRetry || isExplicitProbe || triggerMsg != WM_LBUTTONUP)
+        {
+            g_postInputFollowUpArmed = false;
+        }
+        CompleteProbeAck(shared, probeToken, kProbeResultHit);
+        return;
+    }
+
+    // 目标窗口原生支持 IMR_QUERYCHARPOSITION，但本次返回 0 说明已明确离开可编辑输入控件
+    if (knownImrRoot)
+    {
+        g_postInputFollowUpArmed = false;
+        InvalidateSharedCaret(shared, rootHwnd, triggerMsg, 0, pf);
+        CompleteProbeAck(shared, probeToken, kProbeResultInvalidated);
+        return;
+    }
+
+    // 已知纯 IMM32 窗口且宿主句柄已解绑 HIMC 时立即按协议作废
     if (!hasImc && g_lastImmPushRootHwnd == rootHwnd)
     {
         g_postInputFollowUpArmed = false;
-        InvalidateSharedCaret(shared, rootHwnd, triggerMsg, 0, 0);
+        InvalidateSharedCaret(shared, rootHwnd, triggerMsg, 0, pf);
+        CompleteProbeAck(shared, probeToken, kProbeResultInvalidated);
         return;
     }
 
+    // 2. 第二优先级：仅针对非过渡态原生 TSF 文档执行 GetTextExt 采样
     POINT tsfPt = { 0, 0 };
     LONG tsfW = 0;
     LONG tsfH = 22;
-    LONG pf = hasImc ? kProtoHasImc : 0;
-
     if (TrySampleTsfCaretSafe(rootRect, hasImc, &tsfPt, &tsfW, &tsfH, &pf))
     {
-        bool hadPrev = (g_lastTsfSamplePt.x >= 0 && g_lastTsfSamplePt.y >= 0);
-        bool moved = !hadPrev || (g_lastTsfSamplePt.x != tsfPt.x || g_lastTsfSamplePt.y != tsfPt.y);
+        bool hadPrev = (g_lastSamplePt.x >= 0 && g_lastSamplePt.y >= 0);
+        bool moved = !hadPrev || (g_lastSamplePt.x != tsfPt.x || g_lastSamplePt.y != tsfPt.y);
 
-        // 非点击触发（如切窗焦点恢复/按键）若坐标未变且超出 2.5s 实时窗口，不盲目续命时间戳，保证无实时光标时回退底部中央
-        if (!moved && triggerMsg != WM_LBUTTONUP && g_lastConfirmedSampleTick != 0 && (now - g_lastConfirmedSampleTick) > 2500)
+        if (!isExplicitProbe && !moved && triggerMsg != WM_LBUTTONUP &&
+            g_lastConfirmedSampleTick != 0 && (now - g_lastConfirmedSampleTick) > 2500)
         {
             if (isFollowUpRetry)
             {
                 g_postInputFollowUpArmed = false;
             }
+            CompleteProbeAck(shared, probeToken, kProbeResultNoSignal);
             return;
         }
 
-        g_lastTsfSamplePt = tsfPt;
-        if (moved || triggerMsg == WM_LBUTTONUP)
+        g_lastSamplePt = tsfPt;
+        if (moved || triggerMsg == WM_LBUTTONUP || isExplicitProbe)
         {
             g_lastConfirmedSampleTick = now;
         }
@@ -727,10 +1016,11 @@ static void ExecuteDeferredTsfSample(HWND fallbackHwnd, UINT triggerMsg, bool is
         InterlockedIncrement(&shared->ExplicitPosUpdates);
         WriteSharedCaretSample(shared, rootHwnd, targetHwnd, rootRect, tsfPt, tsfW, tsfH, 4, pf, triggerMsg, 0, 0, now);
 
-        if (moved || isFollowUpRetry || triggerMsg != WM_LBUTTONUP)
+        if (moved || isFollowUpRetry || isExplicitProbe || triggerMsg != WM_LBUTTONUP)
         {
             g_postInputFollowUpArmed = false;
         }
+        CompleteProbeAck(shared, probeToken, kProbeResultHit);
         return;
     }
 
@@ -742,30 +1032,38 @@ static void ExecuteDeferredTsfSample(HWND fallbackHwnd, UINT triggerMsg, bool is
     {
         g_postInputFollowUpArmed = false;
         InvalidateSharedCaret(shared, rootHwnd, triggerMsg, 0, pf);
+        CompleteProbeAck(shared, probeToken, kProbeResultInvalidated);
         return;
     }
 
+    shared->ProtocolFlags = pf;
     if (isFollowUpRetry)
     {
         g_postInputFollowUpArmed = false;
     }
+    CompleteProbeAck(shared, probeToken, kProbeResultNoSignal);
 }
 
-static void ArmPostDispatchTsfSample(HWND hwnd, UINT msg, ULONGLONG now)
+/// <summary>
+/// 预约在当前输入消息 DispatchMessage 完成后通过 WM_NULL 在顶层消息泵执行安全采样。
+/// </summary>
+static void ArmPostDispatchCaretSample(HWND hwnd, UINT msg, ULONGLONG now)
 {
-    g_pendingPostInputTsf = true;
+    g_pendingPostInputSample = true;
     g_postInputFollowUpArmed = true;
     g_pendingPostInputHwnd = hwnd;
     g_pendingPostInputMsg = msg;
     g_pendingPostInputTick = now;
 
-    // 投递零副作用 WM_NULL，确保当前消息在 DispatchMessage 完成后立刻唤醒 WH_GETMESSAGE 执行后置采样
     if (hwnd != NULL && IsWindow(hwnd))
     {
         PostMessageW(hwnd, WM_NULL, 0, 0);
     }
 }
 
+/// <summary>
+/// 处理 CallWndProc 与 GetMessage 捕获到的 IME 及焦点交互消息。
+/// </summary>
 static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lParam, bool fromGetMessage)
 {
     (void)lParam;
@@ -789,7 +1087,6 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
     {
         if (msg == WM_IME_SETCONTEXT && wParam == 0)
         {
-            // Normal window deactivation; do not treat blur as an explicit ImmAssociateContext(NULL).
             return;
         }
         if ((now - g_lastStateCheckTick) < 16)
@@ -819,46 +1116,37 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
         return;
     }
 
-    // 队列化交互消息 (WM_LBUTTONUP / WM_KEYUP / WM_CHAR) 在 WH_GETMESSAGE 阶段尚未进入 WndProc，
-    // 跳过纯修饰键 (Shift/Ctrl/Alt/Win/CapsLock) 防止切输入法误刷新陈旧 CUAS 坐标，
-    // 其余输入在 DispatchMessage 完成后立刻经 WM_NULL 精确采样
+    // 队列化输入事件跳过纯修饰键，其余统一推迟至 DispatchMessage 完成后在顶层消息泵边界安全采样
     if (fromGetMessage && (msg == WM_LBUTTONUP || msg == WM_KEYUP || msg == WM_CHAR))
     {
         if (msg == WM_KEYUP && IsModifierOnlyVirtualKey(wParam))
         {
             return;
         }
-        ArmPostDispatchTsfSample(targetHwnd, msg, now);
+        ArmPostDispatchCaretSample(targetHwnd, msg, now);
         return;
     }
 
+    // 仅检测实际输入目标句柄上的 HIMC，绝不回退至顶层外壳窗口伪造输入上下文
     HIMC hImc = ImmGetContext(targetHwnd);
-    HWND imcOwner = targetHwnd;
-    if (hImc == NULL && rootHwnd != targetHwnd)
-    {
-        hImc = ImmGetContext(rootHwnd);
-        imcOwner = rootHwnd;
-    }
-
     if (hImc == NULL)
     {
-        // 若已知窗口走 IMM32 且显式解除 HIMC，直接作废；否则在焦点切入时按 TSF 协议校验（KEYBOARD_DISABLED/EMPTYCONTEXT/TRANSITORY）
         if ((msg == WM_SETFOCUS || (msg == WM_IME_SETCONTEXT && wParam != 0)) && g_lastImmPushRootHwnd != rootHwnd)
         {
-            ArmPostDispatchTsfSample(targetHwnd, msg, now);
+            ArmPostDispatchCaretSample(targetHwnd, msg, now);
             return;
         }
 
-        InvalidateSharedCaret(shared, rootHwnd, msg, wParam, 0);
+        InvalidateSharedCaret(shared, rootHwnd, msg, wParam, g_imrSupportedRootHwnd == rootHwnd ? kProtoImrSupported : 0);
         return;
     }
 
     if (!isPosPush)
     {
-        ImmReleaseContext(imcOwner, hImc);
+        ImmReleaseContext(targetHwnd, hImc);
         if (msg == WM_SETFOCUS || (msg == WM_IME_SETCONTEXT && wParam != 0))
         {
-            ArmPostDispatchTsfSample(targetHwnd, msg, now);
+            ArmPostDispatchCaretSample(targetHwnd, msg, now);
         }
         return;
     }
@@ -870,7 +1158,7 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
     LONG caretH = 22;
     LONG sourceKind = 0;
     LONG compStyle = 0;
-    LONG pf = kProtoHasImc;
+    LONG pf = kProtoHasImc | (g_imrSupportedRootHwnd == rootHwnd ? kProtoImrSupported : 0);
 
     COMPOSITIONFORM cf = {};
     if (ImmGetCompositionWindow(hImc, &cf) && cf.dwStyle != 0)
@@ -925,33 +1213,15 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
     }
 
-    ImmReleaseContext(imcOwner, hImc);
+    ImmReleaseContext(targetHwnd, hImc);
 
     if (sourceKind == 1 || sourceKind == 2)
     {
         g_lastImmPosPushTick = now;
         g_lastConfirmedSampleTick = now;
         g_lastImmPushRootHwnd = rootHwnd;
-        g_lastTsfSamplePt = screenPt;
+        g_lastSamplePt = screenPt;
         g_postInputFollowUpArmed = false;
-    }
-
-    if (sourceKind == 0 && fromGetMessage && (now - g_lastTsfSampleTick) >= 20)
-    {
-        g_lastTsfSampleTick = now;
-        POINT tsfPt = { 0, 0 };
-        LONG tsfW = 0;
-        LONG tsfH = 22;
-        LONG tsfPf = kProtoHasImc;
-        if (TrySampleTsfCaretSafe(rootRect, true, &tsfPt, &tsfW, &tsfH, &tsfPf))
-        {
-            screenPt = tsfPt;
-            caretW = tsfW;
-            caretH = tsfH;
-            pf = tsfPf;
-            sourceKind = 4;
-            g_lastTsfSamplePt = tsfPt;
-        }
     }
 
     if (sourceKind == 0)
@@ -985,17 +1255,34 @@ static LRESULT CALLBACK GetMsgHookProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
     if (nCode == HC_ACTION && wParam == PM_REMOVE && lParam != 0)
     {
-        const MSG* m = reinterpret_cast<const MSG*>(lParam);
+        MSG* m = reinterpret_cast<MSG*>(lParam);
         if (m != NULL)
         {
-            // 优先在 DispatchMessage 执行完毕后的下一次泵边界完成 TSF 后置采样
-            if (g_pendingPostInputTsf)
+            if (g_probeCaretMsg == 0)
             {
-                g_pendingPostInputTsf = false;
+                g_probeCaretMsg = RegisterWindowMessageW(kProbeCaretMsgName);
+            }
+
+            // 响应主控进程投递的异步光标探测消息：在顶层消息泵零重入执行并吞掉消息避免惊动宿主窗口过程
+            if (g_probeCaretMsg != 0 && m->message == g_probeCaretMsg)
+            {
+                LONG probeToken = static_cast<LONG>(m->wParam);
+                HWND probeHwnd = m->hwnd;
+                m->message = WM_NULL;
+                m->wParam = 0;
+                m->lParam = 0;
+                ExecuteDeferredCaretSample(probeHwnd, g_probeCaretMsg, false, true, probeToken);
+                return CallNextHookEx(NULL, nCode, wParam, lParam);
+            }
+
+            // 优先在 DispatchMessage 执行完毕后的下一次顶层消息泵边界完成安全采样
+            if (g_pendingPostInputSample)
+            {
+                g_pendingPostInputSample = false;
                 HWND sampleHwnd = (g_pendingPostInputHwnd != NULL && IsWindow(g_pendingPostInputHwnd))
                     ? g_pendingPostInputHwnd
                     : m->hwnd;
-                ExecuteDeferredTsfSample(sampleHwnd, g_pendingPostInputMsg, false);
+                ExecuteDeferredCaretSample(sampleHwnd, g_pendingPostInputMsg, false, false, 0);
             }
             else if (g_postInputFollowUpArmed)
             {
@@ -1004,13 +1291,13 @@ static LRESULT CALLBACK GetMsgHookProc(int nCode, WPARAM wParam, LPARAM lParam)
                 {
                     g_postInputFollowUpArmed = false;
                 }
-                else if (elapsed >= 40)
+                else if (elapsed >= 45)
                 {
                     g_postInputFollowUpArmed = false;
                     HWND sampleHwnd = (g_pendingPostInputHwnd != NULL && IsWindow(g_pendingPostInputHwnd))
                         ? g_pendingPostInputHwnd
                         : m->hwnd;
-                    ExecuteDeferredTsfSample(sampleHwnd, g_pendingPostInputMsg, true);
+                    ExecuteDeferredCaretSample(sampleHwnd, g_pendingPostInputMsg, true, false, 0);
                 }
             }
 

@@ -3,25 +3,32 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace FluentOsdPro
 {
     /// <summary>
-    /// Generic, zero-hardcoding in-process IME caret sampler bridge.
-    /// Automatically attaches FluentOsdImeHook.dll (WH_CALLWNDPROC + WH_GETMESSAGE) on-demand ONLY to the UI thread
-    /// of foreground windows whose standard Win32/MSAA/UIA caret probes yield nothing (e.g. custom GPU terminals),
-    /// detaching immediately when switching back to standard apps.
+    /// 通用按需进程内 IME/光标采样桥接器。
+    /// 仅对标准 Win32/MSAA/UIA 无光标输出的自绘前沿窗口挂载 FluentOsdImeHook.dll，
+    /// 通过顶层消息泵边界异步触发标准 WM_IME_REQUEST(IMR_QUERYCHARPOSITION) 协议直查与 IMM32/原生 TSF 采样。
     /// </summary>
     internal static class ImeHookCaretBridge
     {
         private const string SharedMapName = @"Local\FluentOsdPro_ImeCaret_v1";
+        private const string ProbeAckEventName = @"Local\FluentOsdPro_ImeProbeAck_v1";
+        private const string ProbeCaretMsgName = "FluentOsdPro_ProbeCaret_v1";
         private const string HookDllName = "FluentOsdImeHook.dll";
         private const uint PageReadWrite = 0x04;
         private const uint FileMapAllAccess = 0x000F001F;
         private const uint SddlRevision1 = 1;
+        private const uint WaitObject0 = 0x00000000;
+        private const int ProbeResultHit = 1;
+        private const int ProbeResultInvalidated = 2;
         private const long ActiveSwitchReuseMaxAgeMs = 4000L;
         private const long AppSwitchRestoreMaxAgeMs = 15000L;
         private const long LiveMaxAgeMs = 2000L;
+        private const long ProbeReuseFreshMs = 35L;
+        private const int SyncProbeTimeoutMs = 25;
         private const int MaxWindowSizeDriftPx = 36;
         private const int EmptyAttachStrikeLimit = 3;
         private const ulong EmptyAttachCooldownMs = 300000UL;
@@ -55,6 +62,8 @@ namespace FluentOsdPro
             public int ImmCtxNulls;
             public int InvalidationGen;
             public int SampleHits;
+            public int ProbeAckToken;
+            public int ProbeResultCode;
         }
 
         private sealed class CachedHookRecord
@@ -105,6 +114,20 @@ namespace FluentOsdPro
             uint dwMaximumSizeLow,
             string lpName);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateEventW(
+            ref SecurityAttributes lpEventAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool bManualReset,
+            [MarshalAs(UnmanagedType.Bool)] bool bInitialState,
+            string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ResetEvent(IntPtr hEvent);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr MapViewOfFile(
             IntPtr hFileMappingObject,
@@ -145,6 +168,13 @@ namespace FluentOsdPro
             out IntPtr SecurityDescriptor,
             out uint SecurityDescriptorSize);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint RegisterWindowMessageW(string lpString);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -164,6 +194,7 @@ namespace FluentOsdPro
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
         private static readonly object SyncLock = new object();
+        private static readonly object ProbeGate = new object();
         private static readonly Dictionary<IntPtr, CachedHookRecord> PerWindowCache = new Dictionary<IntPtr, CachedHookRecord>();
         private static readonly HashSet<IntPtr> AutoHookedWindows = new HashSet<IntPtr>();
         private static readonly Dictionary<IntPtr, int> EmptyAttachStrikesByHwnd = new Dictionary<IntPtr, int>();
@@ -195,13 +226,16 @@ namespace FluentOsdPro
         private static bool _initialized;
         private static bool _available;
         private static IntPtr _hMap = IntPtr.Zero;
+        private static IntPtr _hProbeAckEvent = IntPtr.Zero;
         private static IntPtr _pView = IntPtr.Zero;
         private static IntPtr _hDll = IntPtr.Zero;
+        private static uint _probeCaretMsg;
         private static AttachToThreadDelegate _attachFn;
         private static DetachHookDelegate _detachFn;
         private static uint _attachedThreadId;
         private static IntPtr _attachedHwnd = IntPtr.Zero;
         private static int _lastSeenInvalidationGen;
+        private static int _probeTokenSeq;
         private static ulong _lastPruneTickMs;
 
         /// <summary>
@@ -276,15 +310,21 @@ namespace FluentOsdPro
             }
         }
 
-        private static bool IsEligibleForAutoHook(IntPtr hwnd)
+        /// <summary>
+        /// 校验目标窗口是否符合按需自动挂载条件，并区分黑名单进程、常规框架窗口与冷却熔断状态。
+        /// </summary>
+        private static bool CheckAutoHookEligibility(IntPtr hwnd, out string rejectReason)
         {
+            rejectReason = string.Empty;
             if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
             {
+                rejectReason = "invalidHwnd";
                 return false;
             }
 
             if (HookCooldownUntilByHwnd.TryGetValue(hwnd, out ulong cooldownUntil) && GetTickCount64() < cooldownUntil)
             {
+                rejectReason = "cooldownActive";
                 return false;
             }
 
@@ -294,6 +334,7 @@ namespace FluentOsdPro
                 uint tid = GetWindowThreadProcessId(hwnd, out pid);
                 if (tid == 0 || pid == 0)
                 {
+                    rejectReason = "invalidThread";
                     return false;
                 }
 
@@ -308,12 +349,18 @@ namespace FluentOsdPro
                         string.Equals(cls, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(cls, "SDL_app", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(cls, "#32768", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "#32770", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "XamlWindow", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cls, "TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase) ||
+                        cls.StartsWith("HwndWrapper[", StringComparison.OrdinalIgnoreCase) ||
                         cls.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
                         cls.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         cls.IndexOf("ToolSaveBits", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         cls.IndexOf("PopupSaveBits", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         cls.IndexOf("snip-overlay", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
+                        rejectReason = "excludedClass";
                         return false;
                     }
                 }
@@ -323,6 +370,7 @@ namespace FluentOsdPro
                     string name = p.ProcessName ?? string.Empty;
                     if (string.IsNullOrEmpty(name) || ExcludedProcessNames.Contains(name))
                     {
+                        rejectReason = "excludedProcess";
                         return false;
                     }
 
@@ -333,6 +381,7 @@ namespace FluentOsdPro
                         {
                             if (IsWow64Process(p.Handle, out bool isWow64) && isWow64)
                             {
+                                rejectReason = "wow64Process";
                                 return false;
                             }
                         }
@@ -346,10 +395,14 @@ namespace FluentOsdPro
             }
             catch
             {
+                rejectReason = "processQueryFailed";
                 return false;
             }
         }
 
+        /// <summary>
+        /// 判断指定窗口是否已登记走按需钩子快速通道。
+        /// </summary>
         public static bool IsWindowKnownToNeedHook(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return false;
@@ -359,6 +412,9 @@ namespace FluentOsdPro
             }
         }
 
+        /// <summary>
+        /// 当窗口通过标准 Win32/MSAA/UIA 成功返回光标时，将其移出钩子通道并立即卸载钩子。
+        /// </summary>
         public static void MarkWindowAsStandardCaret(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return;
@@ -372,6 +428,9 @@ namespace FluentOsdPro
             }
         }
 
+        /// <summary>
+        /// 明确离开可编辑区域时清除对应窗口缓存并重置共享内存计数，防止切换窗口回灌陈旧坐标。
+        /// </summary>
         public static void MarkWindowLeftEditableInput(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return;
@@ -379,7 +438,6 @@ namespace FluentOsdPro
             lock (SyncLock)
             {
                 removed = PerWindowCache.Remove(hwnd);
-                // 同步清空当前共享内存残留采样，彻底杜绝 DetachLocked 切窗时将已作废坐标回灌复活（防文件夹/非输入区幽灵误弹）
                 if (_attachedHwnd == hwnd && _pView != IntPtr.Zero)
                 {
                     ClearSharedCountersLocked();
@@ -392,6 +450,79 @@ namespace FluentOsdPro
             }
         }
 
+        /// <summary>
+        /// 向已挂载的目标窗口线程投递异步光标探测消息，并在极短超时窗口内等待目标线程顶层消息泵回执。
+        /// 仅在非 UI 线程等待，且通过 PostMessage 入队彻底杜绝目标进程 WndProc 重入。
+        /// </summary>
+        private static void TriggerAsyncProbeIfAttached(IntPtr fg, bool forceProbe)
+        {
+            if (fg == IntPtr.Zero || _probeCaretMsg == 0)
+            {
+                return;
+            }
+
+            IntPtr ackEvent;
+            lock (SyncLock)
+            {
+                if (!_available || _pView == IntPtr.Zero || _attachedHwnd != fg || _attachedThreadId == 0)
+                {
+                    return;
+                }
+
+                if (!forceProbe)
+                {
+                    ImeHookSharedState cur = ReadSharedStateStableLocked();
+                    ulong now = GetTickCount64();
+                    if (cur.ImeActive != 0 && cur.LastSampleTickMs > 0 && now >= cur.LastSampleTickMs &&
+                        (now - cur.LastSampleTickMs) <= (ulong)ProbeReuseFreshMs)
+                    {
+                        return;
+                    }
+                }
+
+                ackEvent = _hProbeAckEvent;
+            }
+
+            lock (ProbeGate)
+            {
+                int token = Interlocked.Increment(ref _probeTokenSeq);
+                if (token == 0)
+                {
+                    token = Interlocked.Increment(ref _probeTokenSeq);
+                }
+
+                if (ackEvent != IntPtr.Zero)
+                {
+                    ResetEvent(ackEvent);
+                }
+
+                if (!PostMessageW(fg, _probeCaretMsg, new IntPtr(token), IntPtr.Zero))
+                {
+                    return;
+                }
+
+                if (ackEvent != IntPtr.Zero)
+                {
+                    WaitForSingleObject(ackEvent, (uint)SyncProbeTimeoutMs);
+                }
+                else
+                {
+                    ulong deadline = GetTickCount64() + (ulong)SyncProbeTimeoutMs;
+                    while (GetTickCount64() < deadline)
+                    {
+                        if (Marshal.ReadInt32(_pView, Marshal.OffsetOf(typeof(ImeHookSharedState), nameof(ImeHookSharedState.ProbeAckToken)).ToInt32()) == token)
+                        {
+                            break;
+                        }
+                        Thread.Sleep(2);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 被动焦点徽章可见期间轮询钩子通道最新光标坐标，主动拉取一帧实时 IMR/TSF 协议结果以同步跟随或即时隐藏。
+        /// </summary>
         public static bool TryPollPassiveFollowCaret(
             IntPtr fg,
             out ExactCaretAnchor anchor,
@@ -405,6 +536,8 @@ namespace FluentOsdPro
                 return false;
             }
 
+            TriggerAsyncProbeIfAttached(fg, forceProbe: true);
+
             lock (SyncLock)
             {
                 if (!_available || _pView == IntPtr.Zero)
@@ -413,8 +546,10 @@ namespace FluentOsdPro
                 }
 
                 ImeHookSharedState snap = IngestSharedStateIntoCacheLocked();
-                if (snap.InvalidationGen > 0 || snap.ImmCtxNulls > 0)
+                if (snap.ProbeResultCode == ProbeResultInvalidated ||
+                    (snap.ImeActive == 0 && (snap.InvalidationGen > 0 || snap.ImmCtxNulls > 0)))
                 {
+                    PerWindowCache.Remove(fg);
                     explicitlyInvalidated = true;
                     return false;
                 }
@@ -456,6 +591,9 @@ namespace FluentOsdPro
             }
         }
 
+        /// <summary>
+        /// 确保目标窗口已挂载进程内钩子并执行一次按需实时采样，随后解析最新有效光标坐标。
+        /// </summary>
         public static bool EnsureAttachedAndTryGetCaret(
             IntPtr fg,
             bool allowRecentReuse,
@@ -476,6 +614,7 @@ namespace FluentOsdPro
                 Initialize();
             }
 
+            bool newlyAttached = false;
             lock (SyncLock)
             {
                 if (!_available || _pView == IntPtr.Zero)
@@ -486,19 +625,25 @@ namespace FluentOsdPro
 
                 PruneDeadWindowsLocked();
 
-                if (!IsEligibleForAutoHook(fg))
+                if (!CheckAutoHookEligibility(fg, out string rejectReason))
                 {
-                    diagnostic = "excludedProcess";
+                    diagnostic = rejectReason;
                     return false;
                 }
 
                 AutoHookedWindows.Add(fg);
-                AttachLockedIfNeeded(fg);
+                newlyAttached = AttachLockedIfNeeded(fg);
             }
+
+            // 挂载后立刻执行一次零重入异步探测，消除首次切窗时的盲区并实时校验是否已离开输入区
+            TriggerAsyncProbeIfAttached(fg, forceProbe: newlyAttached || allowRecentReuse || allowAppSwitchRestore);
 
             return TryGetCaretForWindow(fg, allowRecentReuse, allowAppSwitchRestore, out anchor, out diagnostic);
         }
 
+        /// <summary>
+        /// 初始化共享内存、回执同步事件及原生钩子 DLL 导出入口。
+        /// </summary>
         public static void Initialize()
         {
             lock (SyncLock)
@@ -518,6 +663,7 @@ namespace FluentOsdPro
                         return;
                     }
 
+                    _probeCaretMsg = RegisterWindowMessageW(ProbeCaretMsgName);
                     if (!CreateLowIntegritySharedMemory())
                     {
                         return;
@@ -551,6 +697,9 @@ namespace FluentOsdPro
             }
         }
 
+        /// <summary>
+        /// 根据当前前台窗口变化同步钩子挂载状态：离开已知目标窗口时立即卸载。
+        /// </summary>
         public static void SyncForForegroundWindow(IntPtr fg)
         {
             if (!_initialized)
@@ -580,21 +729,20 @@ namespace FluentOsdPro
             }
         }
 
-        private static void AttachLockedIfNeeded(IntPtr fg)
+        private static bool AttachLockedIfNeeded(IntPtr fg)
         {
             uint pid;
             uint tid = GetWindowThreadProcessId(fg, out pid);
             if (tid == 0)
             {
-                return;
+                return false;
             }
 
             if (tid == _attachedThreadId && fg == _attachedHwnd)
             {
-                return;
+                return false;
             }
 
-            // Flush any valid sample into per-window cache before resetting shared counters
             IngestSharedStateIntoCacheLocked();
             ClearSharedCountersLocked();
             bool ok = _attachFn(tid, fg);
@@ -603,16 +751,19 @@ namespace FluentOsdPro
                 _attachedThreadId = tid;
                 _attachedHwnd = fg;
                 Program.LogInfo("[ImeHook] Auto-attached to HWND=" + fg + " (PID=" + pid + ", TID=" + tid + ")");
+                return true;
             }
-            else
-            {
-                int err = Marshal.GetLastWin32Error();
-                _attachedThreadId = 0;
-                _attachedHwnd = IntPtr.Zero;
-                Program.LogInfo("[ImeHook] AttachToThread failed for HWND=" + fg + " (PID=" + pid + ", TID=" + tid + ", err=" + err + ")");
-            }
+
+            int err = Marshal.GetLastWin32Error();
+            _attachedThreadId = 0;
+            _attachedHwnd = IntPtr.Zero;
+            Program.LogInfo("[ImeHook] AttachToThread failed for HWND=" + fg + " (PID=" + pid + ", TID=" + tid + ", err=" + err + ")");
+            return false;
         }
 
+        /// <summary>
+        /// 从共享内存及窗口相对坐标缓存中裁决当前光标锚点与完整诊断信息。
+        /// </summary>
         public static bool TryGetCaretForWindow(
             IntPtr fg,
             bool allowRecentReuse,
@@ -653,11 +804,13 @@ namespace FluentOsdPro
                                ",w=" + snap.CaretWidth +
                                ",h=" + snap.CaretHeight +
                                ",pf=0x" + snap.ProtocolFlags.ToString("X") +
+                               ",pr=" + snap.ProbeResultCode +
                                ",lastMsg=0x" + snap.LastMsg.ToString("X") +
                                ",wParam=0x" + snap.LastWParam.ToString("X") +
                                ",style=0x" + snap.LastCompStyle.ToString("X");
 
-                if (snap.ImeActive == 0 && (snap.InvalidationGen > 0 || snap.ImmCtxNulls > 0))
+                if (snap.ProbeResultCode == ProbeResultInvalidated ||
+                    (snap.ImeActive == 0 && (snap.InvalidationGen > 0 || snap.ImmCtxNulls > 0)))
                 {
                     PerWindowCache.Remove(fg);
                     diagnostic = "invalidated(" + stats + ")";
@@ -682,7 +835,8 @@ namespace FluentOsdPro
                 {
                     bool baseValid = rec.WasActiveWhenLeft &&
                                      snap.ImmCtxNulls == 0 &&
-                                     snap.InvalidationGen == 0;
+                                     snap.InvalidationGen == 0 &&
+                                     snap.ProbeResultCode != ProbeResultInvalidated;
 
                     if (allowAppSwitchRestore && baseValid && ageMs <= AppSwitchRestoreMaxAgeMs)
                     {
@@ -690,7 +844,6 @@ namespace FluentOsdPro
                     }
                     else if (!allowRecentReuse || !baseValid || snap.ImeActive == 0 || ageMs > ActiveSwitchReuseMaxAgeMs)
                     {
-                        // 主动切键时若无实时有效光标，严禁复用陈旧旧坐标，返回 false 让 StatusOsdWindow 干净回退到屏幕底部中央
                         diagnostic = (allowRecentReuse || allowAppSwitchRestore ? "expiredOrUnbound" : "notLiveExplicit") +
                                      "(age=" + ageMs + "ms,wasAct=" + (rec.WasActiveWhenLeft ? "1" : "0") + "," + stats + ")";
                         return false;
@@ -739,10 +892,14 @@ namespace FluentOsdPro
                 case 1: return "ImmComp";
                 case 2: return "ImmCand";
                 case 4: return "TsfGetTextExt";
+                case 5: return "ImrQueryCharPos";
                 default: return "LocalCaret";
             }
         }
 
+        /// <summary>
+        /// 退出时卸载钩子并释放共享内存、事件句柄和原生 DLL 模块。
+        /// </summary>
         public static void Shutdown()
         {
             lock (SyncLock)
@@ -762,6 +919,11 @@ namespace FluentOsdPro
                     CloseHandle(_hMap);
                     _hMap = IntPtr.Zero;
                 }
+                if (_hProbeAckEvent != IntPtr.Zero)
+                {
+                    CloseHandle(_hProbeAckEvent);
+                    _hProbeAckEvent = IntPtr.Zero;
+                }
                 if (_hDll != IntPtr.Zero)
                 {
                     FreeLibrary(_hDll);
@@ -779,7 +941,7 @@ namespace FluentOsdPro
                 ImeHookSharedState snap = _pView != IntPtr.Zero ? IngestSharedStateIntoCacheLocked() : default;
                 _detachFn?.Invoke();
 
-                // 连续多次挂载均无任何有效采样时自动熔断冷却，避免对无光标自绘/串流窗反复挂卸导致句柄累积
+                // 连续多次挂载均无任何有效采样时自动熔断冷却，避免对无光标自绘窗反复挂卸
                 if (prevHwnd != IntPtr.Zero && string.Equals(reason, "ForegroundLeftAutoHookTarget", StringComparison.Ordinal))
                 {
                     if (snap.SampleHits > 0)
@@ -809,6 +971,7 @@ namespace FluentOsdPro
                                 ", posUpd=" + snap.ExplicitPosUpdates +
                                 ", nullCtx=" + snap.ImmCtxNulls + ", inv=" + snap.InvalidationGen +
                                 ", hits=" + snap.SampleHits +
+                                ", pf=0x" + snap.ProtocolFlags.ToString("X") +
                                 ", lastPos=" + snap.ScreenX + "," + snap.ScreenY + ")");
             }
             catch
@@ -829,7 +992,7 @@ namespace FluentOsdPro
             }
 
             ImeHookSharedState snap = ReadSharedStateStableLocked();
-            if (snap.InvalidationGen != _lastSeenInvalidationGen)
+            if (snap.InvalidationGen != _lastSeenInvalidationGen || snap.ProbeResultCode == ProbeResultInvalidated)
             {
                 _lastSeenInvalidationGen = snap.InvalidationGen;
                 if (snap.TargetHwnd != 0)
@@ -871,7 +1034,7 @@ namespace FluentOsdPro
             }
 
             _lastSeenInvalidationGen = 0;
-            ImeHookSharedState empty = new ImeHookSharedState { Version = 3 };
+            ImeHookSharedState empty = new ImeHookSharedState { Version = 4 };
             Marshal.StructureToPtr(empty, _pView, false);
         }
 
@@ -900,10 +1063,11 @@ namespace FluentOsdPro
             return Marshal.PtrToStructure<ImeHookSharedState>(_pView);
         }
 
+        /// <summary>
+        /// 创建低完整性共享内存区与异步回执事件，使中等完整性目标进程可直接打开并回写结果。
+        /// </summary>
         private static bool CreateLowIntegritySharedMemory()
         {
-            // Grant Everyone + AppContainer full access and set Low Integrity mandatory label so
-            // Medium-integrity apps (e.g. Kero) can open and write to the mapping created by elevated FluentOsdPro.
             const string sddl = "D:(A;;GA;;;WD)(A;;GA;;;AC)S:(ML;;NW;;;LW)";
             IntPtr sdPtr = IntPtr.Zero;
             try
@@ -943,6 +1107,13 @@ namespace FluentOsdPro
                     int err = Marshal.GetLastWin32Error();
                     Program.LogInfo("[ImeHook] MapViewOfFile failed (err=" + err + ")");
                     return false;
+                }
+
+                _hProbeAckEvent = CreateEventW(ref sa, false, false, ProbeAckEventName);
+                if (_hProbeAckEvent == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    Program.LogInfo("[ImeHook] CreateEventW failed for probe ack (err=" + err + "); falling back to spin poll.");
                 }
 
                 ClearSharedCountersLocked();

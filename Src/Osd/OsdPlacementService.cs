@@ -101,6 +101,7 @@ namespace FluentOsdPro
         private static long _lastWarmedTick = -10000L;
         private static long _caretInvalidationVersion = 1;
         private static int _passiveMsaaMissStreak;
+        private static int _passiveLeaveMissStreak;
         private static IntPtr _passiveFollowLastFg;
         private static IntPtr _lastWinEventCaretFg;
         private static long _lastWinEventCaretTick = -10000L;
@@ -772,12 +773,18 @@ namespace FluentOsdPro
                 return true;
             }
 
+            // 钩子窗口返回协议级未命中时立刻失效热缓存，防止紧接着切输入法误复用 420ms 内残存坐标
+            if (ImeHookCaretBridge.IsWindowKnownToNeedHook(fg))
+            {
+                InvalidateCaretCache();
+            }
+
             return false;
         }
 
         /// <summary>
         /// 被动焦点徽章可见期间的轻量光标跟随轮询。
-        /// 当初始锚点由高精度 Win32Caret/MsaaCaret 定位时，对单帧闪烁未命中触发的 UIA 回退施加防抖粘性，避免基线差引起垂直跳动。
+        /// 对高精度 Win32Caret/MsaaCaret 单帧闪烁施加基线粘性，并对标准通道偶发灭帧施加连续未命中防抖，避免徽章在输入框内频繁闪断。
         /// </summary>
         public static bool TryFollowPassiveCaret(
             IntPtr fg,
@@ -790,6 +797,7 @@ namespace FluentOsdPro
 
             if (fg == IntPtr.Zero)
             {
+                _passiveLeaveMissStreak = 0;
                 leftEditableInput = true;
                 return false;
             }
@@ -798,20 +806,29 @@ namespace FluentOsdPro
             {
                 _passiveFollowLastFg = fg;
                 _passiveMsaaMissStreak = 0;
+                _passiveLeaveMissStreak = 0;
             }
 
             if (ImeHookCaretBridge.IsWindowKnownToNeedHook(fg))
             {
                 if (ImeHookCaretBridge.TryPollPassiveFollowCaret(fg, out anchor, out bool explicitlyInvalidated))
                 {
+                    _passiveLeaveMissStreak = 0;
                     return true;
                 }
-                leftEditableInput = explicitlyInvalidated;
+                if (explicitlyInvalidated)
+                {
+                    _passiveLeaveMissStreak = 0;
+                    InvalidateCaretCache();
+                    leftEditableInput = true;
+                }
                 return false;
             }
 
             if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: true, isAppSwitch: false, out int cx, out int cy, out int cw, out int ch, out string strategy))
             {
+                _passiveLeaveMissStreak = 0;
+
                 bool preferredWasExactPixelCaret =
                     string.Equals(preferredStrategy, "Win32Caret", StringComparison.Ordinal) ||
                     string.Equals(preferredStrategy, "MsaaCaret", StringComparison.Ordinal) ||
@@ -831,7 +848,6 @@ namespace FluentOsdPro
                     _passiveMsaaMissStreak++;
                     if (_passiveMsaaMissStreak <= 2)
                     {
-                        // 保持原高精度光标坐标，忽略 1~2 帧瞬态 UIA 基线偏差，彻底消除 20~30px 来回跳变
                         return false;
                     }
                 }
@@ -840,6 +856,14 @@ namespace FluentOsdPro
                 return true;
             }
 
+            // 标准光标通道允许短暂闪烁灭帧，连续 3 拍未命中且无近期系统光标事件推流时才判定已离开可编辑区
+            _passiveLeaveMissStreak++;
+            if (_passiveLeaveMissStreak < 3 || HasRecentWinEventCaretForWindow(fg, 450L))
+            {
+                return false;
+            }
+
+            _passiveLeaveMissStreak = 0;
             leftEditableInput = true;
             return false;
         }
@@ -1581,7 +1605,7 @@ namespace FluentOsdPro
                 return false;
             }
 
-            // 排除桌面、任务栏、Windows Shell XAML 岛以及 Qt/Win32 临时悬浮菜单窗口，防止无效探测与日志刷屏
+            // 排除桌面、任务栏、系统 XAML/UWP 壳、WPF 常规窗体及标准系统对话框，避免对无光标非输入区无效挂钩
             if (string.Equals(fgClassName, "Progman", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(fgClassName, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(fgClassName, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
@@ -1589,6 +1613,11 @@ namespace FluentOsdPro
                 string.Equals(fgClassName, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(fgClassName, "SDL_app", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(fgClassName, "#32768", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "#32770", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "XamlWindow", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fgClassName, "TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase) ||
+                fgClassName.StartsWith("HwndWrapper[", StringComparison.OrdinalIgnoreCase) ||
                 fgClassName.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
                 fgClassName.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 fgClassName.IndexOf("ToolSaveBits", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1598,8 +1627,8 @@ namespace FluentOsdPro
                 return false;
             }
 
-            // Browsers / Electron / WinUI / Office / Windows Terminal already expose standard UIA/MSAA carets
-            // when an editable input is focused; returning false on them simply means the user clicked non-editable UI!
+            // 浏览器 / Electron / Windows Terminal / 资源管理器 / Office 等原生提供标准 UIA/MSAA 光标，返回空即代表点击非编辑区；
+            // 未开启无障碍的 JetBrains (SunAwtFrame) 允许在标准探针失配时兜底走 WM_IME_REQUEST(IMR_QUERYCHARPOSITION) 通道
             if (fgClassName.IndexOf("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 fgClassName.IndexOf("MozillaWindowClass", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 fgClassName.IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1607,8 +1636,7 @@ namespace FluentOsdPro
                 fgClassName.IndexOf("CabinetWClass", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 fgClassName.IndexOf("Notepad", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 fgClassName.IndexOf("OpusApp", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                fgClassName.IndexOf("XLMAIN", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                fgClassName.IndexOf("SunAwtFrame", StringComparison.OrdinalIgnoreCase) >= 0)
+                fgClassName.IndexOf("XLMAIN", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return false;
             }
