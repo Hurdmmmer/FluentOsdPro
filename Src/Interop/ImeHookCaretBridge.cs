@@ -35,6 +35,7 @@ namespace FluentOsdPro
             public ulong SourceHwnd;
             public int ScreenX;
             public int ScreenY;
+            public int CaretWidth;
             public int CaretHeight;
             public int RelX;
             public int RelY;
@@ -45,6 +46,7 @@ namespace FluentOsdPro
             public int LastMsg;
             public int LastWParam;
             public int ImeActive;
+            public int ProtocolFlags;
             public ulong LastSampleTickMs;
             public ulong LastImeSampleTickMs;
             public int TotalEvents;
@@ -60,6 +62,7 @@ namespace FluentOsdPro
             public IntPtr TargetHwnd;
             public int RelX;
             public int RelY;
+            public int CaretWidth;
             public int CaretHeight;
             public int WinWidth;
             public int WinHeight;
@@ -448,7 +451,7 @@ namespace FluentOsdPro
                 }
 
                 string srcName = FormatSourceKindName(rec.SourceKind);
-                anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretHeight, "ImeHook_Follow_" + srcName);
+                anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretWidth, rec.CaretHeight, "ImeHook_Follow_" + srcName);
                 return true;
             }
         }
@@ -647,6 +650,9 @@ namespace FluentOsdPro
                                ",inv=" + snap.InvalidationGen +
                                ",active=" + snap.ImeActive +
                                ",hits=" + snap.SampleHits +
+                               ",w=" + snap.CaretWidth +
+                               ",h=" + snap.CaretHeight +
+                               ",pf=0x" + snap.ProtocolFlags.ToString("X") +
                                ",lastMsg=0x" + snap.LastMsg.ToString("X") +
                                ",wParam=0x" + snap.LastWParam.ToString("X") +
                                ",style=0x" + snap.LastCompStyle.ToString("X");
@@ -720,7 +726,7 @@ namespace FluentOsdPro
                 string modeName = isLiveExplicit
                     ? "ImeHook_Live_" + srcName
                     : (isAppSwitchRestore ? "ImeHook_AppSwitchRestore_" + srcName : "ImeHook_ReuseRecent_" + srcName);
-                anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretHeight, modeName);
+                anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretWidth, rec.CaretHeight, modeName);
                 diagnostic = modeName + "(age=" + ageMs + "ms," + stats + ")";
                 return true;
             }
@@ -844,7 +850,8 @@ namespace FluentOsdPro
                     TargetHwnd = recHwnd,
                     RelX = snap.RelX,
                     RelY = snap.RelY,
-                    CaretHeight = snap.CaretHeight >= 10 && snap.CaretHeight <= 120 ? snap.CaretHeight : 22,
+                    CaretWidth = snap.CaretWidth > 0 && snap.CaretWidth <= 140 ? snap.CaretWidth : 0,
+                    CaretHeight = snap.CaretHeight >= 6 && snap.CaretHeight <= 120 ? snap.CaretHeight : 22,
                     WinWidth = snap.WinWidth,
                     WinHeight = snap.WinHeight,
                     SourceKind = snap.SourceKind,
@@ -864,7 +871,7 @@ namespace FluentOsdPro
             }
 
             _lastSeenInvalidationGen = 0;
-            ImeHookSharedState empty = new ImeHookSharedState { Version = 2 };
+            ImeHookSharedState empty = new ImeHookSharedState { Version = 3 };
             Marshal.StructureToPtr(empty, _pView, false);
         }
 

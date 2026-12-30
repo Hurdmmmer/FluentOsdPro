@@ -33,18 +33,25 @@ namespace FluentOsdPro
 
     internal readonly struct ExactCaretAnchor
     {
-        public ExactCaretAnchor(IntPtr hwnd, int xPx, int yPx, int heightPx, string strategy)
+        public ExactCaretAnchor(IntPtr hwnd, int xPx, int yPx, int widthPx, int heightPx, string strategy)
         {
             Hwnd = hwnd;
             XPx = xPx;
             YPx = yPx;
+            WidthPx = widthPx > 0 ? widthPx : 0;
             HeightPx = heightPx;
             Strategy = strategy ?? string.Empty;
+        }
+
+        public ExactCaretAnchor(IntPtr hwnd, int xPx, int yPx, int heightPx, string strategy)
+            : this(hwnd, xPx, yPx, 0, heightPx, strategy)
+        {
         }
 
         public IntPtr Hwnd { get; }
         public int XPx { get; }
         public int YPx { get; }
+        public int WidthPx { get; }
         public int HeightPx { get; }
         public string Strategy { get; }
     }
@@ -87,6 +94,7 @@ namespace FluentOsdPro
         private static bool _lastCaretLookupSuccess;
         private static int _lastCaretXPx;
         private static int _lastCaretYPx;
+        private static int _lastCaretWidthPx;
         private static int _lastCaretHeightPx;
         private static string _lastCaretStrategy = string.Empty;
         private static IntPtr _lastWarmedFg;
@@ -371,12 +379,13 @@ namespace FluentOsdPro
 
             int caretXPx = 0;
             int caretYPx = 0;
+            int caretWidthPx = 0;
             int caretHeightPx = 18;
             bool hasTextCaret = false;
 
             IntPtr hMon;
             if (position == OsdPosition.FollowCursor &&
-                TryGetTextCaretPhysicalPoint(out caretXPx, out caretYPx, out caretHeightPx))
+                TryGetTextCaretPhysicalPoint(out caretXPx, out caretYPx, out caretWidthPx, out caretHeightPx))
             {
                 hasTextCaret = true;
                 hMon = MonitorFromPoint(new Win32Point { X = caretXPx, Y = caretYPx }, MonitorDefaultToNearest);
@@ -430,11 +439,13 @@ namespace FluentOsdPro
                     {
                         double anchorXDip = caretXPx / dpiX;
                         double anchorYDip = caretYPx / dpiY;
+                        double anchorWDip = Math.Max(0.0, Math.Min(48.0, caretWidthPx / dpiX));
                         double anchorHDip = Math.Max(14.0, caretHeightPx / dpiY);
 
                         ComputeCaretRelativeCoordinates(
                             anchorXDip,
                             anchorYDip,
+                            anchorWDip,
                             anchorHDip,
                             widthDip,
                             heightDip,
@@ -554,11 +565,13 @@ namespace FluentOsdPro
 
             double anchorXDip = anchor.XPx / dpiX;
             double anchorYDip = anchor.YPx / dpiY;
+            double anchorWDip = Math.Max(0.0, Math.Min(48.0, anchor.WidthPx / dpiX));
             double anchorHDip = Math.Max(14.0, anchor.HeightPx / dpiY);
 
             ComputeCaretRelativeCoordinates(
                 anchorXDip,
                 anchorYDip,
+                anchorWDip,
                 anchorHDip,
                 widthDip,
                 heightDip,
@@ -573,12 +586,14 @@ namespace FluentOsdPro
         }
 
         /// <summary>
-        /// 根据用户设置的光标相对方位（右上、上居中、左上、右下、下居中、左下、正左、正右）计算浮窗坐标，
-        /// 并在贴近显示器或任务栏边缘空间不足时自动镜像翻转与安全夹持。
+        /// 基于完整 2D 光标矩形 [anchorXDip, anchorXDip + anchorWDip] × [anchorYDip, anchorYDip + anchorHDip]
+        /// 计算 8 方位锚点坐标，兼容细竖线光标与宽块状终端光标（右侧从右边缘起算零遮挡），
+        /// 并在贴近显示器或任务栏边缘空间不足时自动退避与安全夹持。
         /// </summary>
         private static void ComputeCaretRelativeCoordinates(
             double anchorXDip,
             double anchorYDip,
+            double anchorWDip,
             double anchorHDip,
             double widthDip,
             double heightDip,
@@ -594,6 +609,7 @@ namespace FluentOsdPro
             const double hSideGap = 6.0;
             const double vGap = 3.0;
 
+            double anchorRightDip = anchorXDip + anchorWDip;
             double minLeft = monitorBoundsDip.Left + edgeMargin;
             double maxLeft = Math.Max(minLeft, monitorBoundsDip.Right - widthDip - edgeMargin);
             double minTop = monitorBoundsDip.Top + edgeMargin;
@@ -606,25 +622,25 @@ namespace FluentOsdPro
                     left = anchorXDip - widthDip - hCornerGap;
                     if (left < minLeft)
                     {
-                        left = anchorXDip + hCornerGap;
+                        left = anchorRightDip + hCornerGap;
                     }
                     break;
 
                 case CaretRelativePosition.TopCenter:
                 case CaretRelativePosition.BottomCenter:
-                    left = anchorXDip - (widthDip * 0.5) + 0.5;
+                    left = anchorXDip + (anchorWDip * 0.5) - (widthDip * 0.5);
                     break;
 
                 case CaretRelativePosition.LeftCenter:
                     left = anchorXDip - widthDip - hSideGap;
                     if (left < minLeft)
                     {
-                        left = anchorXDip + hSideGap;
+                        left = anchorRightDip + hSideGap;
                     }
                     break;
 
                 case CaretRelativePosition.RightCenter:
-                    left = anchorXDip + hSideGap;
+                    left = anchorRightDip + hSideGap;
                     if (left > maxLeft)
                     {
                         left = anchorXDip - widthDip - hSideGap;
@@ -634,7 +650,7 @@ namespace FluentOsdPro
                 case CaretRelativePosition.TopRight:
                 case CaretRelativePosition.BottomRight:
                 default:
-                    left = anchorXDip + hCornerGap;
+                    left = anchorRightDip + hCornerGap;
                     if (left > maxLeft)
                     {
                         left = anchorXDip - widthDip - hSideGap;
@@ -650,11 +666,11 @@ namespace FluentOsdPro
                     finalTop = anchorYDip + anchorHDip + vGap;
                     if (finalTop > maxTop)
                     {
-                        // 紧贴任务栏的最底行（如 Kero 终端底行）放不下正下方时，右下/左下优先侧移至光标正右/正左齐平，
+                        // 紧贴任务栏的最底行放不下正下方时，右下/左下优先侧移至光标外侧齐平（从 anchorRight/anchorLeft 外边缘起算），
                         // 避免违背用户下侧习惯突然跳到上方；仅当同侧无空间或下居中模式时才镜像翻到上方
-                        if (relativePos == CaretRelativePosition.BottomRight && (anchorXDip + hSideGap) <= maxLeft)
+                        if (relativePos == CaretRelativePosition.BottomRight && (anchorRightDip + hSideGap) <= maxLeft)
                         {
-                            left = anchorXDip + hSideGap;
+                            left = anchorRightDip + hSideGap;
                             finalTop = Math.Min(maxTop, anchorYDip + ((anchorHDip - heightDip) * 0.5));
                         }
                         else if (relativePos == CaretRelativePosition.BottomLeft && (anchorXDip - widthDip - hSideGap) >= minLeft)
@@ -711,14 +727,14 @@ namespace FluentOsdPro
                 return false;
             }
 
-            if (TryGetTextCaretPhysicalPoint(out int xPx, out int yPx, out int hPx))
+            if (TryGetTextCaretPhysicalPoint(out int xPx, out int yPx, out int wPx, out int hPx))
             {
                 string strat;
                 lock (_caretCacheLock)
                 {
                     strat = _lastCaretStrategy ?? string.Empty;
                 }
-                anchor = new ExactCaretAnchor(fg, xPx, yPx, hPx, strat);
+                anchor = new ExactCaretAnchor(fg, xPx, yPx, wPx, hPx, strat);
                 return true;
             }
 
@@ -738,7 +754,7 @@ namespace FluentOsdPro
                 return false;
             }
 
-            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: true, isAppSwitch: isAppSwitch, out int cx, out int cy, out int ch, out string strategy))
+            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: true, isAppSwitch: isAppSwitch, out int cx, out int cy, out int cw, out int ch, out string strategy))
             {
                 lock (_caretCacheLock)
                 {
@@ -747,11 +763,12 @@ namespace FluentOsdPro
                     _lastCaretLookupSuccess = true;
                     _lastCaretXPx = cx;
                     _lastCaretYPx = cy;
+                    _lastCaretWidthPx = cw;
                     _lastCaretHeightPx = ch;
                     _lastCaretStrategy = strategy;
                 }
 
-                anchor = new ExactCaretAnchor(fg, cx, cy, ch, strategy);
+                anchor = new ExactCaretAnchor(fg, cx, cy, cw, ch, strategy);
                 return true;
             }
 
@@ -793,7 +810,7 @@ namespace FluentOsdPro
                 return false;
             }
 
-            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: true, isAppSwitch: false, out int cx, out int cy, out int ch, out string strategy))
+            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: true, isAppSwitch: false, out int cx, out int cy, out int cw, out int ch, out string strategy))
             {
                 bool preferredWasExactPixelCaret =
                     string.Equals(preferredStrategy, "Win32Caret", StringComparison.Ordinal) ||
@@ -819,7 +836,7 @@ namespace FluentOsdPro
                     }
                 }
 
-                anchor = new ExactCaretAnchor(fg, cx, cy, ch, strategy);
+                anchor = new ExactCaretAnchor(fg, cx, cy, cw, ch, strategy);
                 return true;
             }
 
@@ -876,6 +893,7 @@ namespace FluentOsdPro
 
             int xPx = 0;
             int yPx = 0;
+            int wPx = 0;
             int hPx = 20;
             string strategy = string.Empty;
 
@@ -894,6 +912,7 @@ namespace FluentOsdPro
                         {
                             xPx = pt.X;
                             yPx = pt.Y;
+                            wPx = cw > 0 && cw <= 140 ? cw : 0;
                             hPx = ch > 2 && ch < 120 ? ch : 20;
                             strategy = "Win32Caret";
                         }
@@ -902,7 +921,7 @@ namespace FluentOsdPro
             }
 
             if (string.IsNullOrEmpty(strategy) &&
-                TryGetMsaaCaretRect(caretHwnd, ref fgRect, out xPx, out yPx, out hPx))
+                TryGetMsaaCaretRect(caretHwnd, ref fgRect, out xPx, out yPx, out wPx, out hPx))
             {
                 strategy = "MsaaCaret";
             }
@@ -920,6 +939,7 @@ namespace FluentOsdPro
                 _lastCaretLookupSuccess = true;
                 _lastCaretXPx = xPx;
                 _lastCaretYPx = yPx;
+                _lastCaretWidthPx = wPx;
                 _lastCaretHeightPx = hPx;
                 _lastCaretStrategy = strategy;
                 _lastWinEventCaretFg = fg;
@@ -928,7 +948,7 @@ namespace FluentOsdPro
             }
 
             ImeHookCaretBridge.MarkWindowAsStandardCaret(fg);
-            anchor = new ExactCaretAnchor(fg, xPx, yPx, hPx, strategy);
+            anchor = new ExactCaretAnchor(fg, xPx, yPx, wPx, hPx, strategy);
             return true;
         }
 
@@ -1312,7 +1332,7 @@ namespace FluentOsdPro
                         WarmUpWindowTreeSync(fg);
                     }
 
-                    if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: false, isAppSwitch: false, out int cx, out int cy, out int ch, out string strategy))
+                    if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: false, isAppSwitch: false, out int cx, out int cy, out int cw, out int ch, out string strategy))
                     {
                         lock (_caretCacheLock)
                         {
@@ -1321,6 +1341,7 @@ namespace FluentOsdPro
                             _lastCaretLookupSuccess = true;
                             _lastCaretXPx = cx;
                             _lastCaretYPx = cy;
+                            _lastCaretWidthPx = cw;
                             _lastCaretHeightPx = ch;
                             _lastCaretStrategy = strategy;
                         }
@@ -1335,10 +1356,12 @@ namespace FluentOsdPro
         private static bool TryGetTextCaretPhysicalPoint(
             out int xPx,
             out int yPx,
+            out int widthPx,
             out int heightPx)
         {
             xPx = 0;
             yPx = 0;
+            widthPx = 0;
             heightPx = 18;
 
             IntPtr fg = GetForegroundWindow();
@@ -1358,6 +1381,7 @@ namespace FluentOsdPro
                 {
                     xPx = _lastCaretXPx;
                     yPx = _lastCaretYPx;
+                    widthPx = _lastCaretWidthPx;
                     heightPx = _lastCaretHeightPx;
                     cachedStrategy = _lastCaretStrategy;
                 }
@@ -1365,11 +1389,11 @@ namespace FluentOsdPro
 
             if (cachedStrategy != null)
             {
-                Program.LogInfo("[OSD-Caret] Found (" + xPx + "," + yPx + ",h=" + heightPx + ") via " + cachedStrategy + " [cached] for HWND=" + fg + " (" + GetWindowClassNameSafe(fg) + ")");
+                Program.LogInfo("[OSD-Caret] Found (" + xPx + "," + yPx + ",w=" + widthPx + ",h=" + heightPx + ") via " + cachedStrategy + " [cached] for HWND=" + fg + " (" + GetWindowClassNameSafe(fg) + ")");
                 return true;
             }
 
-            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: false, isAppSwitch: false, out xPx, out yPx, out heightPx, out string strategy))
+            if (TryComputeTextCaretPhysicalPoint(fg, isPassiveFocusBadge: false, isAppSwitch: false, out xPx, out yPx, out widthPx, out heightPx, out string strategy))
             {
                 lock (_caretCacheLock)
                 {
@@ -1378,10 +1402,11 @@ namespace FluentOsdPro
                     _lastCaretLookupSuccess = true;
                     _lastCaretXPx = xPx;
                     _lastCaretYPx = yPx;
+                    _lastCaretWidthPx = widthPx;
                     _lastCaretHeightPx = heightPx;
                     _lastCaretStrategy = strategy;
                 }
-                Program.LogInfo("[OSD-Caret] Found (" + xPx + "," + yPx + ",h=" + heightPx + ") via " + strategy + " for HWND=" + fg + " (" + GetWindowClassNameSafe(fg) + ")");
+                Program.LogInfo("[OSD-Caret] Found (" + xPx + "," + yPx + ",w=" + widthPx + ",h=" + heightPx + ") via " + strategy + " for HWND=" + fg + " (" + GetWindowClassNameSafe(fg) + ")");
                 return true;
             }
 
@@ -1395,11 +1420,13 @@ namespace FluentOsdPro
             bool isAppSwitch,
             out int xPx,
             out int yPx,
+            out int widthPx,
             out int heightPx,
             out string strategy)
         {
             xPx = 0;
             yPx = 0;
+            widthPx = 0;
             heightPx = 18;
             strategy = string.Empty;
 
@@ -1426,6 +1453,7 @@ namespace FluentOsdPro
                     {
                         xPx = pt.X;
                         yPx = pt.Y;
+                        widthPx = cw > 0 && cw <= 140 ? cw : 0;
                         heightPx = ch > 2 && ch < 120 ? ch : 20;
                         strategy = "Win32Caret";
                         return true;
@@ -1445,6 +1473,7 @@ namespace FluentOsdPro
                 {
                     xPx = fastHookAnchor.XPx;
                     yPx = fastHookAnchor.YPx;
+                    widthPx = fastHookAnchor.WidthPx;
                     heightPx = fastHookAnchor.HeightPx;
                     strategy = fastHookAnchor.Strategy;
                     Program.LogInfo("[OSD-Caret] Auto ImeHook hit: " + fastDiag + " for HWND=" + fg + " (" + fgClassName + ")");
@@ -1471,7 +1500,7 @@ namespace FluentOsdPro
             }
 
             // 2b. MSAA OBJID_CARET (works in Win32, Office, IDEA, and Chromium/Electron AXSystemCaretWin once warmed)
-            if (TryGetMsaaCaretFromHierarchy(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out heightPx))
+            if (TryGetMsaaCaretFromHierarchy(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out widthPx, out heightPx))
             {
                 ImeHookCaretBridge.MarkWindowAsStandardCaret(fg);
                 MarkWindowUiaPreferred(fg, false);
@@ -1508,7 +1537,7 @@ namespace FluentOsdPro
             }
 
             // 4. Re-check MSAA OBJID_CARET once more after UIA woke up the renderer
-            if (TryGetMsaaCaretFromHierarchy(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out heightPx))
+            if (TryGetMsaaCaretFromHierarchy(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out widthPx, out heightPx))
             {
                 ImeHookCaretBridge.MarkWindowAsStandardCaret(fg);
                 MarkWindowUiaPreferred(fg, false);
@@ -1525,6 +1554,7 @@ namespace FluentOsdPro
                 {
                     xPx = autoHookAnchor.XPx;
                     yPx = autoHookAnchor.YPx;
+                    widthPx = autoHookAnchor.WidthPx;
                     heightPx = autoHookAnchor.HeightPx;
                     strategy = autoHookAnchor.Strategy;
                     Program.LogInfo("[OSD-Caret] Auto ImeHook hit: " + autoDiag + " for HWND=" + fg + " (" + fgClassName + ")");
@@ -1762,14 +1792,15 @@ namespace FluentOsdPro
             ref Win32Rect fgRect,
             out int xPx,
             out int yPx,
+            out int widthPx,
             out int heightPx)
         {
-            if (TryGetMsaaCaretRect(focusHwnd, ref fgRect, out xPx, out yPx, out heightPx))
+            if (TryGetMsaaCaretRect(focusHwnd, ref fgRect, out xPx, out yPx, out widthPx, out heightPx))
             {
                 return true;
             }
 
-            if (focusHwnd != fg && TryGetMsaaCaretRect(fg, ref fgRect, out xPx, out yPx, out heightPx))
+            if (focusHwnd != fg && TryGetMsaaCaretRect(fg, ref fgRect, out xPx, out yPx, out widthPx, out heightPx))
             {
                 return true;
             }
@@ -1780,7 +1811,7 @@ namespace FluentOsdPro
                 {
                     IntPtr child = childRenderWindows[i];
                     if (child != focusHwnd && child != fg &&
-                        TryGetMsaaCaretRect(child, ref fgRect, out xPx, out yPx, out heightPx))
+                        TryGetMsaaCaretRect(child, ref fgRect, out xPx, out yPx, out widthPx, out heightPx))
                     {
                         return true;
                     }
@@ -1789,6 +1820,7 @@ namespace FluentOsdPro
 
             xPx = 0;
             yPx = 0;
+            widthPx = 0;
             heightPx = 20;
             return false;
         }
@@ -2610,10 +2642,12 @@ namespace FluentOsdPro
             ref Win32Rect fgRect,
             out int xPx,
             out int yPx,
+            out int widthPx,
             out int heightPx)
         {
             xPx = 0;
             yPx = 0;
+            widthPx = 0;
             heightPx = 20;
 
             if (hwnd == IntPtr.Zero)
@@ -2641,6 +2675,7 @@ namespace FluentOsdPro
                         {
                             xPx = cx;
                             yPx = cy;
+                            widthPx = cw > 0 && cw <= 140 ? cw : 0;
                             heightPx = ch > 4 ? ch : 20;
                             return true;
                         }
