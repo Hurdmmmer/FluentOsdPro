@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -103,6 +104,9 @@ namespace FluentOsdPro
         private Border _iconBadge;
         private ScaleTransform _tileScale;
         private TextBlock _iconText;
+        private TranslateTransform _iconTextCenterOffset;
+        private Typeface _iconTypeface;
+        private readonly Dictionary<string, Point> _glyphInkCenterOffsetCache = new Dictionary<string, Point>(StringComparer.Ordinal);
         private Viewbox _lockSymbol;
         private Path _lockBodyPath;
         private Path _lockDotPath;
@@ -208,8 +212,9 @@ namespace FluentOsdPro
 
             if (GetWindowRect(_hwnd, out Win32BoundsRect rc) && rc.Right > rc.Left && rc.Bottom > rc.Top)
             {
-                int marginPxX = (int)Math.Round(CanvasMarginDip * _currentDpiX);
-                int marginPxY = (int)Math.Round(CanvasMarginDip * _currentDpiY);
+                double marginDip = (_canvasSizeDip - _visualSizeDip) * 0.5;
+                int marginPxX = (int)Math.Round(marginDip * _currentDpiX);
+                int marginPxY = (int)Math.Round(marginDip * _currentDpiY);
                 left = rc.Left + marginPxX;
                 top = rc.Top + marginPxY;
                 right = rc.Right - marginPxX;
@@ -305,16 +310,19 @@ namespace FluentOsdPro
             };
 
             FontFamily cjkFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI, Microsoft YaHei");
+            _iconTypeface = new Typeface(cjkFont, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+            _iconTextCenterOffset = new TranslateTransform(0.0, 0.0);
             _iconText = new TextBlock
             {
                 Text = "拼",
                 FontFamily = cjkFont,
-                FontSize = 11.2,
+                FontSize = 11.4,
                 FontWeight = FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
-                Margin = new Thickness(0, -0.5, 0, 0)
+                Margin = new Thickness(0),
+                RenderTransform = _iconTextCenterOffset
             };
 
             _lockSymbol = new Viewbox
@@ -329,20 +337,21 @@ namespace FluentOsdPro
             _shackleBounce = new TranslateTransform(0.0, 0.0);
             _lockSymbol.RenderTransform = _shackleBounce;
 
+            // 归一化锁路径至 24x24 绝对几何中心 (X:4..20 左右留白各4, Y:2..22 上下留白各2)
             Canvas lockCanvas = new Canvas { Width = 24, Height = 24 };
             _lockBodyPath = new Path
             {
-                Data = Geometry.Parse("M7.25 7C5.45507 7 4 8.45507 4 10.25V17.75C4 19.5449 5.45507 21 7.25 21H16.75C18.5449 21 20 19.5449 20 17.75V10.25C20 8.45507 18.5449 7 16.75 7H7.25ZM5.5 10.25C5.5 9.2835 6.2835 8.5 7.25 8.5H16.75C17.7165 8.5 18.5 9.2835 18.5 10.25V17.75C18.5 18.7165 17.7165 19.5 16.75 19.5H7.25C6.2835 19.5 5.5 18.7165 5.5 17.75V10.25Z")
+                Data = Geometry.Parse("M7.25 8C5.45507 8 4 9.45507 4 11.25V18.75C4 20.5449 5.45507 22 7.25 22H16.75C18.5449 22 20 20.5449 20 18.75V11.25C20 9.45507 18.5449 8 16.75 8H7.25ZM5.5 11.25C5.5 10.2835 6.2835 9.5 7.25 9.5H16.75C17.7165 9.5 18.5 10.2835 18.5 11.25V18.75C18.5 19.7165 17.7165 20.5 16.75 20.5H7.25C6.2835 20.5 5.5 19.7165 5.5 18.75V11.25Z")
             };
             _lockDotPath = new Path
             {
-                Data = Geometry.Parse("M12 15.5C12.8284 15.5 13.5 14.8284 13.5 14C13.5 13.1716 12.8284 12.5 12 12.5C11.1716 12.5 10.5 13.1716 10.5 14C10.5 14.8284 11.1716 15.5 12 15.5Z")
+                Data = Geometry.Parse("M12 16.5C12.8284 16.5 13.5 15.8284 13.5 15C13.5 14.1716 12.8284 13.5 12 13.5C11.1716 13.5 10.5 14.1716 10.5 15C10.5 15.8284 11.1716 16.5 12 16.5Z")
             };
             _lockShacklePath = new Path
             {
-                Data = Geometry.Parse("M8 7V5C8 2.79086 9.79086 1 12 1C14.2091 1 16 2.79086 16 5V7.75H14.5V5C14.5 3.61929 13.3807 2.5 12 2.5C10.6193 2.5 9.5 3.61929 9.5 5V7H8Z")
+                Data = Geometry.Parse("M8 8V6C8 3.79086 9.79086 2 12 2C14.2091 2 16 3.79086 16 6V8.75H14.5V6C14.5 4.61929 13.3807 3.5 12 3.5C10.6193 3.5 9.5 4.61929 9.5 6V8H8Z")
             };
-            _shackleRotation = new RotateTransform { CenterX = 16, CenterY = 7, Angle = 0 };
+            _shackleRotation = new RotateTransform { CenterX = 16, CenterY = 8, Angle = 0 };
             _lockShacklePath.RenderTransform = _shackleRotation;
 
             lockCanvas.Children.Add(_lockBodyPath);
@@ -382,20 +391,21 @@ namespace FluentOsdPro
                 double monHeightDip = Math.Max(400.0, (monPx.Bottom - monPx.Top) / dpiY);
                 double caretHeightDip = anchor.HeightPx > 0 ? (anchor.HeightPx / dpiY) : 18.0;
 
-                // 紧凑高缩放屏 (如 1536x960 @ 250%) 保持 0.96 精致体量，大逻辑桌面 (1440+ DIP) 平滑微增至 1.10
-                double screenT = Math.Max(0.0, Math.Min(1.0, (monHeightDip - 980.0) / 380.0));
-                double screenFactor = 0.96 + (screenT * 0.14);
+                // 常见逻辑桌面 (<= 1180 DIP，涵盖 1080p@100%、2K@150%、4K@200%/250%) 锁定精准 1.00 整数像素对齐，
+                // 消除 0.96 非整数缩放引起的 28.8px 半像素偏移；仅对超大无缩放逻辑屏 (1180..1500+ DIP) 温和放大至 1.10
+                double screenT = Math.Max(0.0, Math.Min(1.0, (monHeightDip - 1180.0) / 320.0));
+                double screenFactor = 1.00 + (screenT * 0.10);
 
-                // 普通正文 (<= 22 DIP) 稳定不变，仅在超大字号标题输入框 (22..40 DIP) 温和跟随放大最多 16%
+                // 普通正文 (<= 22 DIP) 稳定不变，仅在超大字号标题输入框 (22..40 DIP) 温和跟随放大最多 15%
                 double caretT = Math.Max(0.0, Math.Min(1.0, (caretHeightDip - 22.0) / 18.0));
-                double caretFactor = 1.0 + (caretT * 0.16);
+                double caretFactor = 1.0 + (caretT * 0.15);
 
-                adaptiveFactor = screenFactor * caretFactor;
+                adaptiveFactor = Math.Round((screenFactor * caretFactor) * 20.0) / 20.0;
                 _lastAdaptiveScale = adaptiveFactor;
             }
 
             double userScale = AppSettings.Current.OsdScalePercent / 100.0;
-            double scale = userScale * adaptiveFactor;
+            double scale = Math.Round((userScale * adaptiveFactor) * 20.0) / 20.0;
             if (scale < 0.80) scale = 0.80;
             if (scale > 1.55) scale = 1.55;
 
@@ -405,8 +415,9 @@ namespace FluentOsdPro
                 _surfaceLayoutScale.ScaleY = scale;
             }
 
-            _visualSizeDip = Math.Ceiling(BadgeVisualSizeDip * scale);
-            _canvasSizeDip = Math.Ceiling(CanvasSizeDip * scale);
+            _visualSizeDip = Math.Round(BadgeVisualSizeDip * scale);
+            double scaledMargin = Math.Ceiling(CanvasMarginDip * scale);
+            _canvasSizeDip = _visualSizeDip + (scaledMargin * 2.0);
             if (_hostGrid != null)
             {
                 _hostGrid.Width = _canvasSizeDip;
@@ -414,6 +425,70 @@ namespace FluentOsdPro
             }
             Width = _canvasSizeDip;
             Height = _canvasSizeDip;
+        }
+
+        /// <summary>
+        /// 通过 FormattedText.BuildGeometry 实测字形真实墨水包围盒，将视觉重心精确校准到 20x20 方块绝对中心，
+        /// 消除中文汉字与英文大写字母因字体 Ascent/Descent 行距不对称导致的上下偏移。
+        /// </summary>
+        private void CenterGlyphByInkBounds(string glyph)
+        {
+            if (_iconText == null || _iconTextCenterOffset == null)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(glyph) || _iconTypeface == null)
+            {
+                _iconTextCenterOffset.X = 0.0;
+                _iconTextCenterOffset.Y = 0.0;
+                return;
+            }
+
+            int dpiBucket = (int)Math.Round(Math.Max(1.0, _currentDpiX) * 100.0);
+            string cacheKey = glyph + "|" + _iconText.FontSize.ToString("0.0", CultureInfo.InvariantCulture) + "|" + dpiBucket;
+            if (!_glyphInkCenterOffsetCache.TryGetValue(cacheKey, out Point offset))
+            {
+                offset = new Point(0.0, 0.0);
+                try
+                {
+                    FormattedText ft = new FormattedText(
+                        glyph,
+                        CultureInfo.CurrentUICulture,
+                        FlowDirection.LeftToRight,
+                        _iconTypeface,
+                        _iconText.FontSize,
+                        Brushes.Black,
+                        Math.Max(1.0, _currentDpiX));
+
+                    Geometry geo = ft.BuildGeometry(new Point(0.0, 0.0));
+                    if (geo != null && !geo.IsEmpty())
+                    {
+                        Rect ink = geo.Bounds;
+                        if (!ink.IsEmpty && ink.Width > 0.5 && ink.Height > 0.5)
+                        {
+                            double shiftX = (ft.Width * 0.5) - (ink.X + (ink.Width * 0.5));
+                            double shiftY = (ft.Height * 0.5) - (ink.Y + (ink.Height * 0.5));
+                            if (Math.Abs(shiftX) < 6.0 && Math.Abs(shiftY) < 6.0)
+                            {
+                                offset = new Point(shiftX, shiftY);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                if (_glyphInkCenterOffsetCache.Count > 64)
+                {
+                    _glyphInkCenterOffsetCache.Clear();
+                }
+                _glyphInkCenterOffsetCache[cacheKey] = offset;
+            }
+
+            _iconTextCenterOffset.X = offset.X;
+            _iconTextCenterOffset.Y = offset.Y;
         }
 
         public void Prewarm()
@@ -619,6 +694,10 @@ namespace FluentOsdPro
             _iconText.Text = badgeGlyph ?? string.Empty;
             _lockSymbol.Visibility = isLock ? Visibility.Visible : Visibility.Collapsed;
             _iconText.Visibility = isLock ? Visibility.Collapsed : Visibility.Visible;
+            if (!isLock)
+            {
+                CenterGlyphByInkBounds(_iconText.Text);
+            }
             ApplyVisualStateColors(isEnabled, isLock);
 
             // Set CapsLock shackle pose
@@ -650,6 +729,10 @@ namespace FluentOsdPro
             _activePlacement = placement;
             _currentDpiX = placement.DpiScaleX > 0 ? placement.DpiScaleX : 1.0;
             _currentDpiY = placement.DpiScaleY > 0 ? placement.DpiScaleY : 1.0;
+            if (!isLock)
+            {
+                CenterGlyphByInkBounds(_iconText.Text);
+            }
             _badgeLeftDip = placement.Left;
             _badgeTopDip = placement.FinalTop;
             _placedBelowCaret = anchor.YPx > 0 && _badgeTopDip >= ((anchor.YPx / _currentDpiY) + 4.0);
@@ -763,6 +846,12 @@ namespace FluentOsdPro
             {
                 _currentDpiX = next.DpiScaleX > 0 ? next.DpiScaleX : 1.0;
                 _currentDpiY = next.DpiScaleY > 0 ? next.DpiScaleY : 1.0;
+                UpdateBadgeScaleBounds(anchor, reuseExistingScale: false);
+                next = OsdPlacementService.CalculateAtExactCaret(_visualSizeDip, _visualSizeDip, anchor);
+                if (_lockSymbol.Visibility != Visibility.Visible)
+                {
+                    CenterGlyphByInkBounds(_iconText.Text);
+                }
             }
 
             double targetLeft = next.Left;

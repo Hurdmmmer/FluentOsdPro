@@ -589,10 +589,10 @@ namespace FluentOsdPro
             out double finalTop,
             out double startTop)
         {
-            const double edgeMargin = 8.0;
+            const double edgeMargin = 2.0;
             const double hCornerGap = 4.0;
             const double hSideGap = 6.0;
-            const double vGap = 5.0;
+            const double vGap = 3.0;
 
             double minLeft = monitorBoundsDip.Left + edgeMargin;
             double maxLeft = Math.Max(minLeft, monitorBoundsDip.Right - widthDip - edgeMargin);
@@ -645,12 +645,27 @@ namespace FluentOsdPro
             switch (relativePos)
             {
                 case CaretRelativePosition.BottomRight:
-                case CaretRelativePosition.BottomCenter:
                 case CaretRelativePosition.BottomLeft:
+                case CaretRelativePosition.BottomCenter:
                     finalTop = anchorYDip + anchorHDip + vGap;
                     if (finalTop > maxTop)
                     {
-                        finalTop = anchorYDip - heightDip - vGap;
+                        // 紧贴任务栏的最底行（如 Kero 终端底行）放不下正下方时，右下/左下优先侧移至光标正右/正左齐平，
+                        // 避免违背用户下侧习惯突然跳到上方；仅当同侧无空间或下居中模式时才镜像翻到上方
+                        if (relativePos == CaretRelativePosition.BottomRight && (anchorXDip + hSideGap) <= maxLeft)
+                        {
+                            left = anchorXDip + hSideGap;
+                            finalTop = Math.Min(maxTop, anchorYDip + ((anchorHDip - heightDip) * 0.5));
+                        }
+                        else if (relativePos == CaretRelativePosition.BottomLeft && (anchorXDip - widthDip - hSideGap) >= minLeft)
+                        {
+                            left = anchorXDip - widthDip - hSideGap;
+                            finalTop = Math.Min(maxTop, anchorYDip + ((anchorHDip - heightDip) * 0.5));
+                        }
+                        else
+                        {
+                            finalTop = anchorYDip - heightDip - vGap;
+                        }
                     }
                     break;
 

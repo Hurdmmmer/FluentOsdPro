@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -206,6 +207,9 @@ namespace FluentOsdPro
         private ScaleTransform _contentScale;
         private Border _iconBadge;
         private TextBlock _iconText;
+        private TranslateTransform _iconTextCenterOffset;
+        private Typeface _iconTypeface;
+        private readonly Dictionary<string, Point> _glyphInkCenterOffsetCache = new Dictionary<string, Point>(StringComparer.Ordinal);
         private ScaleTransform _genericIconScale;
         private TranslateTransform _genericIconBounce;
 
@@ -377,22 +381,25 @@ namespace FluentOsdPro
                 VerticalAlignment = VerticalAlignment.Stretch
             };
 
+            _iconTypeface = new Typeface(cjkFont, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+            _iconTextCenterOffset = new TranslateTransform(0.0, 0.0);
             _iconText = new TextBlock
             {
-                Text = "中",
+                Text = "拼",
                 FontFamily = cjkFont,
                 FontSize = 10.5,
                 FontWeight = FontWeights.Bold,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
-                Margin = new Thickness(0, -0.5, 0, 0)
+                Margin = new Thickness(0),
+                RenderTransform = _iconTextCenterOffset
             };
 
             _lockSymbol = new Viewbox
             {
-                Width = 13.0,
-                Height = 13.0,
+                Width = 10.8,
+                Height = 10.8,
                 Stretch = Stretch.Uniform,
                 Visibility = Visibility.Collapsed,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -403,6 +410,7 @@ namespace FluentOsdPro
             lockSymbolTransformGroup.Children.Add(_shackleBounce);
             _lockSymbol.RenderTransform = lockSymbolTransformGroup;
 
+            // 与 CaretBadgeWindow 共用归一化 24x24 绝对中心锁路径 (Y:2..22 上下留白完全对称)
             Canvas lockCanvas = new Canvas
             {
                 Width = 24,
@@ -410,20 +418,20 @@ namespace FluentOsdPro
             };
             _lockBodyPath = new Path
             {
-                Data = Geometry.Parse("M7.25 7C5.45507 7 4 8.45507 4 10.25V17.75C4 19.5449 5.45507 21 7.25 21H16.75C18.5449 21 20 19.5449 20 17.75V10.25C20 8.45507 18.5449 7 16.75 7H7.25ZM5.5 10.25C5.5 9.2835 6.2835 8.5 7.25 8.5H16.75C17.7165 8.5 18.5 9.2835 18.5 10.25V17.75C18.5 18.7165 17.7165 19.5 16.75 19.5H7.25C6.2835 19.5 5.5 18.7165 5.5 17.75V10.25Z")
+                Data = Geometry.Parse("M7.25 8C5.45507 8 4 9.45507 4 11.25V18.75C4 20.5449 5.45507 22 7.25 22H16.75C18.5449 22 20 20.5449 20 18.75V11.25C20 9.45507 18.5449 8 16.75 8H7.25ZM5.5 11.25C5.5 10.2835 6.2835 9.5 7.25 9.5H16.75C17.7165 9.5 18.5 10.2835 18.5 11.25V18.75C18.5 19.7165 17.7165 20.5 16.75 20.5H7.25C6.2835 20.5 5.5 19.7165 5.5 18.75V11.25Z")
             };
             _lockDotPath = new Path
             {
-                Data = Geometry.Parse("M12 15.5C12.8284 15.5 13.5 14.8284 13.5 14C13.5 13.1716 12.8284 12.5 12 12.5C11.1716 12.5 10.5 13.1716 10.5 14C10.5 14.8284 11.1716 15.5 12 15.5Z")
+                Data = Geometry.Parse("M12 16.5C12.8284 16.5 13.5 15.8284 13.5 15C13.5 14.1716 12.8284 13.5 12 13.5C11.1716 13.5 10.5 14.1716 10.5 15C10.5 15.8284 11.1716 16.5 12 16.5Z")
             };
             _lockShacklePath = new Path
             {
-                Data = Geometry.Parse("M8 7V5C8 2.79086 9.79086 1 12 1C14.2091 1 16 2.79086 16 5V7.75H14.5V5C14.5 3.61929 13.3807 2.5 12 2.5C10.6193 2.5 9.5 3.61929 9.5 5V7H8Z")
+                Data = Geometry.Parse("M8 8V6C8 3.79086 9.79086 2 12 2C14.2091 2 16 3.79086 16 6V8.75H14.5V6C14.5 4.61929 13.3807 3.5 12 3.5C10.6193 3.5 9.5 4.61929 9.5 6V8H8Z")
             };
             _shackleRotation = new RotateTransform
             {
                 CenterX = 16,
-                CenterY = 7,
+                CenterY = 8,
                 Angle = 0
             };
             _lockShacklePath.RenderTransform = _shackleRotation;
@@ -1016,8 +1024,8 @@ namespace FluentOsdPro
                 _iconBadge.HorizontalAlignment = HorizontalAlignment.Left;
                 _iconBadge.VerticalAlignment = VerticalAlignment.Center;
                 _iconText.FontSize = 10.5;
-                _lockSymbol.Width = 13.0;
-                _lockSymbol.Height = 13.0;
+                _lockSymbol.Width = 10.8;
+                _lockSymbol.Height = 10.8;
                 _titleText.Visibility = Visibility.Visible;
             }
         }
@@ -1118,6 +1126,10 @@ namespace FluentOsdPro
             bool isLock = visualMode == OsdVisualMode.CapsLock;
             _lockSymbol.Visibility = isLock ? Visibility.Visible : Visibility.Collapsed;
             _iconText.Visibility = isLock ? Visibility.Collapsed : Visibility.Visible;
+            if (!isLock)
+            {
+                CenterCapsuleGlyphByInkBounds(badgeGlyph);
+            }
 
             if (_needsForceRestyle)
             {
@@ -1288,29 +1300,78 @@ namespace FluentOsdPro
             }
         }
 
+        private void CenterCapsuleGlyphByInkBounds(string glyph)
+        {
+            if (_iconText == null || _iconTextCenterOffset == null)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(glyph) || _iconTypeface == null)
+            {
+                _iconTextCenterOffset.X = 0.0;
+                _iconTextCenterOffset.Y = 0.0;
+                return;
+            }
+
+            int dpiBucket = (int)Math.Round(Math.Max(1.0, _currentDpiX) * 100.0);
+            string cacheKey = glyph + "|" + _iconText.FontSize.ToString("0.0", CultureInfo.InvariantCulture) + "|" + dpiBucket;
+            if (!_glyphInkCenterOffsetCache.TryGetValue(cacheKey, out Point offset))
+            {
+                offset = new Point(0.0, 0.0);
+                try
+                {
+                    FormattedText ft = new FormattedText(
+                        glyph,
+                        CultureInfo.CurrentUICulture,
+                        FlowDirection.LeftToRight,
+                        _iconTypeface,
+                        _iconText.FontSize,
+                        Brushes.Black,
+                        Math.Max(1.0, _currentDpiX));
+
+                    Geometry geo = ft.BuildGeometry(new Point(0.0, 0.0));
+                    if (geo != null && !geo.IsEmpty())
+                    {
+                        Rect ink = geo.Bounds;
+                        if (!ink.IsEmpty && ink.Width > 0.5 && ink.Height > 0.5)
+                        {
+                            double shiftX = (ft.Width * 0.5) - (ink.X + (ink.Width * 0.5));
+                            double shiftY = (ft.Height * 0.5) - (ink.Y + (ink.Height * 0.5));
+                            if (Math.Abs(shiftX) < 5.0 && Math.Abs(shiftY) < 5.0)
+                            {
+                                offset = new Point(shiftX, shiftY);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                if (_glyphInkCenterOffsetCache.Count > 48)
+                {
+                    _glyphInkCenterOffsetCache.Clear();
+                }
+                _glyphInkCenterOffsetCache[cacheKey] = offset;
+            }
+
+            _iconTextCenterOffset.X = offset.X;
+            _iconTextCenterOffset.Y = offset.Y;
+        }
+
         private void ApplyBadgeColors(bool isEnabled)
         {
+            // 大写锁定与中/英输入法彻底统一为同一套圆角底块 + 高对比反白前景设计语言
             bool isLock = _lastVisualMode == OsdVisualMode.CapsLock;
             if (isLock)
             {
-                if (_isCompactBadgeMode)
-                {
-                    _iconBadge.Background = isEnabled ? (_activeAccentBrush ?? _neutralBadgeBgBrush) : (_dimmedBadgeBgBrush ?? Brushes.Transparent);
-                    _iconBadge.BorderThickness = new Thickness(0);
-                    SolidColorBrush lockBrush = isEnabled ? (_activeBadgeFgBrush ?? _activeForegroundBrush) : _dimmedForegroundBrush;
-                    _lockBodyPath.Fill = lockBrush;
-                    _lockDotPath.Fill = lockBrush;
-                    _lockShacklePath.Fill = lockBrush;
-                }
-                else
-                {
-                    _iconBadge.Background = Brushes.Transparent;
-                    _iconBadge.BorderThickness = new Thickness(0);
-                    SolidColorBrush lockBrush = isEnabled ? (_activeAccentBrush ?? _activeForegroundBrush) : _dimmedForegroundBrush;
-                    _lockBodyPath.Fill = lockBrush;
-                    _lockDotPath.Fill = lockBrush;
-                    _lockShacklePath.Fill = lockBrush;
-                }
+                _iconBadge.Background = isEnabled ? (_activeAccentBrush ?? _neutralBadgeBgBrush) : (_dimmedBadgeBgBrush ?? Brushes.Transparent);
+                _iconBadge.BorderThickness = new Thickness(0);
+                SolidColorBrush lockBrush = isEnabled ? (_activeBadgeFgBrush ?? _activeForegroundBrush) : _activeForegroundBrush;
+                _lockBodyPath.Fill = lockBrush;
+                _lockDotPath.Fill = lockBrush;
+                _lockShacklePath.Fill = lockBrush;
             }
             else
             {

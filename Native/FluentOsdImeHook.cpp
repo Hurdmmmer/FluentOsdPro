@@ -47,12 +47,15 @@ static ULONGLONG g_lastImeSampleTick = 0;
 static ULONGLONG g_lastStateCheckTick = 0;
 static ULONGLONG g_lastTsfSampleTick = 0;
 static ULONGLONG g_lastImmPosPushTick = 0;
+static ULONGLONG g_lastConfirmedSampleTick = 0;
 static bool g_pendingPostInputTsf = false;
 static bool g_postInputFollowUpArmed = false;
 static HWND g_pendingPostInputHwnd = NULL;
 static UINT g_pendingPostInputMsg = 0;
 static ULONGLONG g_pendingPostInputTick = 0;
 static POINT g_lastTsfSamplePt = { -1, -1 };
+static POINT g_pendingClickScreenPt = { 0, 0 };
+static bool g_hasPendingClickPt = false;
 
 typedef HRESULT (WINAPI *PFN_TF_GetThreadMgr)(ITfThreadMgr **pptim);
 
@@ -254,6 +257,14 @@ static bool IsImeContextVerifyMessage(UINT msg)
            msg == WM_SETFOCUS;
 }
 
+static bool IsModifierOnlyVirtualKey(WPARAM vk)
+{
+    return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+           vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+           vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+           vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL;
+}
+
 static bool IsRelevantMessage(UINT msg, WPARAM wParam)
 {
     return IsExplicitImePosPush(msg, wParam) || IsImeContextVerifyMessage(msg);
@@ -328,6 +339,9 @@ static bool ResolveTargetWindow(HWND msgHwnd, HWND* outTargetHwnd, HWND* outRoot
 static void InvalidateSharedCaret(ImeHookSharedState* shared, HWND rootHwnd, UINT msg, WPARAM wParam)
 {
     InterlockedIncrement(&shared->ImmCtxNulls);
+    g_lastTsfSamplePt.x = -1;
+    g_lastTsfSamplePt.y = -1;
+    g_lastConfirmedSampleTick = 0;
 
     LONG seq = shared->Seq;
     InterlockedExchange(&shared->Seq, (seq | 1));
@@ -570,16 +584,57 @@ static void ExecuteDeferredTsfSample(HWND fallbackHwnd, UINT triggerMsg, bool is
 
     if (TrySampleTsfCaretSafe(rootRect, &tsfPt, &tsfH, &hasTsfFocus, &noLayout, &readOnly))
     {
-        bool moved = (g_lastTsfSamplePt.x != tsfPt.x || g_lastTsfSamplePt.y != tsfPt.y);
+        bool hadPrev = (g_lastTsfSamplePt.x >= 0 && g_lastTsfSamplePt.y >= 0);
+        bool moved = !hadPrev || (g_lastTsfSamplePt.x != tsfPt.x || g_lastTsfSamplePt.y != tsfPt.y);
+
+        // 识别 CUAS 僵尸回吐：鼠标点击到明显远离旧光标的位置，但 TSF 仍原样吐回未变动的旧坐标
+        if (!moved && triggerMsg == WM_LBUTTONUP && g_hasPendingClickPt)
+        {
+            LONG dy = tsfPt.y - g_pendingClickScreenPt.y;
+            if (dy < 0) dy = -dy;
+            LONG dx = g_pendingClickScreenPt.x - tsfPt.x;
+            bool clickFarFromStaleCaret = (dy > 85) || (dx < -140) || (dx > 720);
+            if (clickFarFromStaleCaret)
+            {
+                if (!isFollowUpRetry)
+                {
+                    // 保留 40ms 后的一次异步帧补采机会，且绝不刷新陈旧时间戳
+                    return;
+                }
+
+                g_postInputFollowUpArmed = false;
+                g_hasPendingClickPt = false;
+                InvalidateSharedCaret(shared, rootHwnd, triggerMsg, 0);
+                return;
+            }
+        }
+
+        // 非点击触发（如焦点/按键）若坐标毫无变化且距上次真实移动已超过 2.5s，不盲目续命旧时间戳，让主动切键干净回退到底部中央
+        if (!moved && triggerMsg != WM_LBUTTONUP && g_lastConfirmedSampleTick != 0 && (now - g_lastConfirmedSampleTick) > 2500)
+        {
+            if (isFollowUpRetry)
+            {
+                g_postInputFollowUpArmed = false;
+            }
+            return;
+        }
+
         g_lastTsfSamplePt = tsfPt;
+        if (moved || triggerMsg == WM_LBUTTONUP)
+        {
+            g_lastConfirmedSampleTick = now;
+        }
 
         InterlockedIncrement(&shared->ExplicitPosUpdates);
         WriteSharedCaretSample(shared, rootHwnd, targetHwnd, rootRect, tsfPt, tsfH, 4, triggerMsg, 0, 0, now);
 
-        // 若首次采样坐标已变化或已是二次补采，结束本轮追踪；若刚点击且坐标尚未变化则保留 40ms 后的异步帧补采
         if (moved || isFollowUpRetry || triggerMsg != WM_LBUTTONUP)
         {
             g_postInputFollowUpArmed = false;
+            if (triggerMsg == WM_LBUTTONUP)
+            {
+                g_hasPendingClickPt = false;
+            }
         }
         return;
     }
@@ -666,9 +721,14 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
     }
 
     // 队列化交互消息 (WM_LBUTTONUP / WM_KEYUP / WM_CHAR) 在 WH_GETMESSAGE 阶段尚未进入 WndProc，
-    // 不在分发前读旧坐标，而是预约在 DispatchMessage 完成后立刻经 WM_NULL 精确采样
+    // 跳过纯修饰键 (Shift/Ctrl/Alt/Win/CapsLock) 防止切输入法误刷新陈旧 CUAS 坐标，
+    // 其余输入在 DispatchMessage 完成后立刻经 WM_NULL 精确采样
     if (fromGetMessage && (msg == WM_LBUTTONUP || msg == WM_KEYUP || msg == WM_CHAR))
     {
+        if (msg == WM_KEYUP && IsModifierOnlyVirtualKey(wParam))
+        {
+            return;
+        }
         ArmPostDispatchTsfSample(targetHwnd, msg, now);
         return;
     }
@@ -765,6 +825,8 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
     if (sourceKind == 1 || sourceKind == 2)
     {
         g_lastImmPosPushTick = now;
+        g_lastConfirmedSampleTick = now;
+        g_lastTsfSamplePt = screenPt;
         g_postInputFollowUpArmed = false;
     }
 
@@ -847,6 +909,11 @@ static LRESULT CALLBACK GetMsgHookProc(int nCode, WPARAM wParam, LPARAM lParam)
 
             if (IsRelevantMessage(m->message, m->wParam) || m->message == WM_CHAR)
             {
+                if (m->message == WM_LBUTTONUP)
+                {
+                    g_pendingClickScreenPt = m->pt;
+                    g_hasPendingClickPt = true;
+                }
                 HandleHookMessage(m->hwnd, m->message, m->wParam, m->lParam, true);
             }
         }

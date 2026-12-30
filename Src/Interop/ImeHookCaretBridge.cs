@@ -19,8 +19,9 @@ namespace FluentOsdPro
         private const uint PageReadWrite = 0x04;
         private const uint FileMapAllAccess = 0x000F001F;
         private const uint SddlRevision1 = 1;
-        private const long ReuseMaxAgeMs = 45000L;
-        private const long LiveMaxAgeMs = 1800L;
+        private const long ActiveSwitchReuseMaxAgeMs = 4000L;
+        private const long AppSwitchRestoreMaxAgeMs = 15000L;
+        private const long LiveMaxAgeMs = 2000L;
         private const int MaxWindowSizeDriftPx = 36;
         private const int EmptyAttachStrikeLimit = 3;
         private const ulong EmptyAttachCooldownMs = 300000UL;
@@ -371,18 +372,20 @@ namespace FluentOsdPro
         public static void MarkWindowLeftEditableInput(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return;
+            bool removed;
             lock (SyncLock)
             {
-                bool removed = PerWindowCache.Remove(hwnd);
+                removed = PerWindowCache.Remove(hwnd);
                 // 同步清空当前共享内存残留采样，彻底杜绝 DetachLocked 切窗时将已作废坐标回灌复活（防文件夹/非输入区幽灵误弹）
                 if (_attachedHwnd == hwnd && _pView != IntPtr.Zero)
                 {
                     ClearSharedCountersLocked();
                 }
-                if (removed)
-                {
-                    Program.LogInfo("[ImeHook] Cleared cached caret on LeftEditableInput for HWND=" + hwnd);
-                }
+            }
+            OsdPlacementService.InvalidateCaretCache();
+            if (removed)
+            {
+                Program.LogInfo("[ImeHook] Cleared cached caret on LeftEditableInput for HWND=" + hwnd);
             }
         }
 
@@ -671,17 +674,17 @@ namespace FluentOsdPro
 
                 if (!isLiveExplicit)
                 {
-                    bool canRestoreActiveWindow = rec.WasActiveWhenLeft &&
-                                                  snap.ImmCtxNulls == 0 &&
-                                                  snap.InvalidationGen == 0 &&
-                                                  ageMs <= ReuseMaxAgeMs;
+                    bool baseValid = rec.WasActiveWhenLeft &&
+                                     snap.ImmCtxNulls == 0 &&
+                                     snap.InvalidationGen == 0;
 
-                    if (allowAppSwitchRestore && canRestoreActiveWindow)
+                    if (allowAppSwitchRestore && baseValid && ageMs <= AppSwitchRestoreMaxAgeMs)
                     {
                         isAppSwitchRestore = true;
                     }
-                    else if (!allowRecentReuse || !canRestoreActiveWindow)
+                    else if (!allowRecentReuse || !baseValid || snap.ImeActive == 0 || ageMs > ActiveSwitchReuseMaxAgeMs)
                     {
+                        // 主动切键时若无实时有效光标，严禁复用陈旧旧坐标，返回 false 让 StatusOsdWindow 干净回退到屏幕底部中央
                         diagnostic = (allowRecentReuse || allowAppSwitchRestore ? "expiredOrUnbound" : "notLiveExplicit") +
                                      "(age=" + ageMs + "ms,wasAct=" + (rec.WasActiveWhenLeft ? "1" : "0") + "," + stats + ")";
                         return false;
