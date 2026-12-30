@@ -29,15 +29,20 @@ namespace FluentOsdPro
         private const int PrimaryJapanese = 0x11;
         private const int ImeCmodeNative = 0x0001;
         private const int ImeCmodeKatakana = 0x0002;
-        private const int PollIntervalMs = 110;
-        private const int QuickCheckDelayMs = 60;
-        private const int FollowUpCheckDelayMs = 165;
+        private const int ActivePollIntervalMs = 100;
+        private const int IdlePollIntervalMs = 450;
+        private const int QuickCheckDelayMs = 18;
+        private const int FollowUpCheckDelayMs = 65;
+        private const int LateFollowUpCheckDelayMs = 145;
+        private const long ActivePollWindowMs = 1400L;
 
         private readonly DispatcherTimer _timer;
         private readonly DispatcherTimer _quickCheckTimer;
         private readonly DispatcherTimer _followUpCheckTimer;
+        private readonly DispatcherTimer _lateFollowUpCheckTimer;
         private readonly InputMethodTracker _tracker;
         private readonly uint _ownPid;
+        private long _activePollUntilTick = -10000L;
         private bool _pendingForceEmit;
         private bool _disposed;
 
@@ -98,7 +103,7 @@ namespace FluentOsdPro
             _tracker = new InputMethodTracker(InputMethodTracker.DefaultWindowQuietMilliseconds);
             _timer = new DispatcherTimer(DispatcherPriority.Background)
             {
-                Interval = TimeSpan.FromMilliseconds(PollIntervalMs)
+                Interval = TimeSpan.FromMilliseconds(IdlePollIntervalMs)
             };
             _timer.Tick += OnTick;
 
@@ -113,6 +118,21 @@ namespace FluentOsdPro
                 Interval = TimeSpan.FromMilliseconds(FollowUpCheckDelayMs)
             };
             _followUpCheckTimer.Tick += OnFollowUpCheckTick;
+
+            _lateFollowUpCheckTimer = new DispatcherTimer(DispatcherPriority.Normal)
+            {
+                Interval = TimeSpan.FromMilliseconds(LateFollowUpCheckDelayMs)
+            };
+            _lateFollowUpCheckTimer.Tick += OnLateFollowUpCheckTick;
+        }
+
+        private void BoostPollCadence(long nowTick)
+        {
+            _activePollUntilTick = nowTick + ActivePollWindowMs;
+            if (_timer.Interval.TotalMilliseconds > ActivePollIntervalMs)
+            {
+                _timer.Interval = TimeSpan.FromMilliseconds(ActivePollIntervalMs);
+            }
         }
 
         public event EventHandler<InputMethodChangedEventArgs> InputMethodChanged;
@@ -126,13 +146,17 @@ namespace FluentOsdPro
 
             long nowTick = Program.MonotonicTickMs();
             _tracker.NotifyUserKeyActivity(nowTick);
+            BoostPollCadence(nowTick);
 
             if (scheduleQuickCheck)
             {
                 _quickCheckTimer.Stop();
+                _quickCheckTimer.Interval = TimeSpan.FromMilliseconds(QuickCheckDelayMs);
                 _quickCheckTimer.Start();
                 _followUpCheckTimer.Stop();
                 _followUpCheckTimer.Start();
+                _lateFollowUpCheckTimer.Stop();
+                _lateFollowUpCheckTimer.Start();
             }
         }
 
@@ -169,9 +193,11 @@ namespace FluentOsdPro
 
             _quickCheckTimer.Stop();
             _followUpCheckTimer.Stop();
+            _lateFollowUpCheckTimer.Stop();
             _pendingForceEmit = false;
             long nowTick = Program.MonotonicTickMs();
             _tracker.NotifyUserKeyActivity(nowTick);
+            BoostPollCadence(nowTick);
             PollOnce(forceEmit: true);
         }
 
@@ -184,10 +210,12 @@ namespace FluentOsdPro
 
             long nowTick = Program.MonotonicTickMs();
             _tracker.NotifyUserKeyActivity(nowTick);
+            BoostPollCadence(nowTick);
             _pendingForceEmit = true;
             _followUpCheckTimer.Stop();
+            _lateFollowUpCheckTimer.Stop();
             _quickCheckTimer.Stop();
-            _quickCheckTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(20, delayMs));
+            _quickCheckTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(18, delayMs));
             _quickCheckTimer.Start();
         }
 
@@ -200,6 +228,7 @@ namespace FluentOsdPro
 
             long nowTick = Program.MonotonicTickMs();
             _tracker.ResetWindowQuietPeriod(hwnd, nowTick);
+            BoostPollCadence(nowTick);
         }
 
         private static bool IsTransientOverlayWindow(IntPtr hwnd)
@@ -218,8 +247,8 @@ namespace FluentOsdPro
                     string.Equals(cls, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(cls, "Shell_InputSwitchTopLevelWindow", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(cls, "Shell_InputSwitchDismissOverlay", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cls, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cls, "TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase) ||
+                    cls.StartsWith("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                    cls.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     string.Equals(cls, "#32768", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
@@ -245,6 +274,7 @@ namespace FluentOsdPro
             _timer.Stop();
             _quickCheckTimer.Stop();
             _followUpCheckTimer.Stop();
+            _lateFollowUpCheckTimer.Stop();
         }
 
         private void OnQuickCheckTick(object sender, EventArgs e)
@@ -253,37 +283,55 @@ namespace FluentOsdPro
             _quickCheckTimer.Interval = TimeSpan.FromMilliseconds(QuickCheckDelayMs);
             bool force = _pendingForceEmit;
             _pendingForceEmit = false;
-            PollOnce(forceEmit: force);
+            if (PollOnce(forceEmit: force))
+            {
+                _followUpCheckTimer.Stop();
+                _lateFollowUpCheckTimer.Stop();
+            }
         }
 
         private void OnFollowUpCheckTick(object sender, EventArgs e)
         {
             _followUpCheckTimer.Stop();
+            if (PollOnce())
+            {
+                _lateFollowUpCheckTimer.Stop();
+            }
+        }
+
+        private void OnLateFollowUpCheckTick(object sender, EventArgs e)
+        {
+            _lateFollowUpCheckTimer.Stop();
             PollOnce();
         }
 
         private void OnTick(object sender, EventArgs e)
         {
+            long nowTick = Program.MonotonicTickMs();
+            if (nowTick > _activePollUntilTick && _timer.Interval.TotalMilliseconds < IdlePollIntervalMs)
+            {
+                _timer.Interval = TimeSpan.FromMilliseconds(IdlePollIntervalMs);
+            }
             PollOnce();
         }
 
-        private void PollOnce(bool forceEmit = false)
+        private bool PollOnce(bool forceEmit = false)
         {
             if (!AppSettings.Current.ImeFlyoutEnabled || Program.IsInTransientFocusSession)
             {
-                return;
+                return false;
             }
 
             InputMethodSnapshot snapshot = CaptureForegroundSnapshot();
             if (snapshot == null)
             {
-                return;
+                return false;
             }
 
             long nowTick = Program.MonotonicTickMs();
 
             // When the user actively switches keyboard layouts from a non-Chinese layout (e.g. 0x0409 English)
-            // to the Chinese IME (0x0804), automatically ensure Chinese native conversion mode ("中") is active.
+            // to the Chinese IME (0x0804), automatically ensure Chinese native conversion mode is active.
             if (_tracker.IsUserSwitchFromNonChineseToChineseLayout(snapshot, nowTick) &&
                 snapshot.ConversionMode != InputConversionModeKind.ChineseMode)
             {
@@ -303,7 +351,10 @@ namespace FluentOsdPro
                 Program.LogInfo("[IME] Mode changed -> " + changed.LanguageFamily + "/" + changed.ConversionMode +
                                 " (HWND=" + changed.WindowHandle + ", LangId=0x" + changed.LangId.ToString("X4") + ")");
                 InputMethodChanged?.Invoke(this, new InputMethodChangedEventArgs(changed));
+                return true;
             }
+
+            return false;
         }
 
         private InputMethodSnapshot CaptureForegroundSnapshot()
@@ -559,6 +610,8 @@ namespace FluentOsdPro
             _quickCheckTimer.Tick -= OnQuickCheckTick;
             _followUpCheckTimer.Stop();
             _followUpCheckTimer.Tick -= OnFollowUpCheckTick;
+            _lateFollowUpCheckTimer.Stop();
+            _lateFollowUpCheckTimer.Tick -= OnLateFollowUpCheckTick;
         }
     }
 }

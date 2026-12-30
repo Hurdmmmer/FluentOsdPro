@@ -35,23 +35,24 @@ namespace FluentOsdPro
         private const uint SwpNoMove = 0x0002;
         private static readonly IntPtr HwndTopMost = new IntPtr(-1);
 
-        // Visible badge is 26x26 DIP centered inside a 38x38 DIP transparent canvas (6 DIP margin per side
-        // for crisp vector rim shadow and micro-lift/scale headroom without clipping).
-        public const double BadgeVisualSizeDip = 26.0;
+        // macOS Sonoma 黄金基准尺寸：20x20 DIP 单层实心/磨砂方块居中于 32x32 DIP 透明画布（四边各留 6 DIP 投影与入场余量）
+        public const double BadgeVisualSizeDip = 20.0;
         private const double CanvasMarginDip = 6.0;
-        private const double CanvasSizeDip = BadgeVisualSizeDip + (CanvasMarginDip * 2.0); // 38 DIP
+        private const double CanvasSizeDip = BadgeVisualSizeDip + (CanvasMarginDip * 2.0); // 32 DIP
 
         private const double EnterFadeMs = 65.0;
         private const double EnterScaleMs = 75.0;
         private const double ExitFadeFastMs = 48.0;
         private const double ExitFadeTimeoutMs = 60.0;
         private const double SwitchPulseMs = 80.0;
-        private const double FollowGlideMs = 70.0;
-        private const int GlideIntervalMs = 8;
+        // 临界阻尼弹簧角频率 (omega = 30.0 -> 约 155ms 丝滑无过冲落定，60/120Hz VSync 连续跟手)
+        private const double SpringOmega = 30.0;
+        private const double SpringSettlePosDip = 0.30;
+        private const double SpringSettleVelDipPerSec = 4.0;
 
         private const double PassiveBadgeMaxIdleMs = 4500.0;
         private const long PassiveTypingMinVisibleMs = 0L;
-        private const long ActiveCompactTypingMinVisibleMs = 850L;
+        private const long ActiveCompactTypingMinVisibleMs = 120L;
 
         private enum BadgePhase
         {
@@ -63,7 +64,11 @@ namespace FluentOsdPro
 
         private readonly DispatcherTimer _hideTimer;
         private readonly DispatcherTimer _exitFinalizeTimer;
-        private readonly DispatcherTimer _glideTimer;
+        private bool _springActive;
+        private long _springLastTickMs;
+        private double _springVelX;
+        private double _springVelY;
+        private double _lastAdaptiveScale = 1.0;
         private IntPtr _hwnd = IntPtr.Zero;
         private HwndSource _hwndSource;
         private bool _prewarmed;
@@ -79,11 +84,8 @@ namespace FluentOsdPro
         private double _canvasSizeDip = CanvasSizeDip;
         private double _badgeLeftDip;
         private double _badgeTopDip;
-        private double _glideFromLeftDip;
-        private double _glideFromTopDip;
         private double _glideToLeftDip;
         private double _glideToTopDip;
-        private long _glideStartTickMs;
         private OsdPlacement _activePlacement;
         private bool _placedBelowCaret;
         private IntPtr _lastLockedFgHwnd = IntPtr.Zero;
@@ -108,9 +110,11 @@ namespace FluentOsdPro
         private TranslateTransform _shackleBounce;
 
         private SolidColorBrush _activeAccentBrush;
-        private SolidColorBrush _dimmedBadgeBgBrush;
+        private SolidColorBrush _activeBorderBrush;
         private SolidColorBrush _activeBadgeFgBrush;
-        private SolidColorBrush _dimmedForegroundBrush;
+        private SolidColorBrush _neutralCardBgBrush;
+        private SolidColorBrush _neutralBorderBrush;
+        private SolidColorBrush _neutralForegroundBrush;
         private bool _lastStateEnabled = true;
         private bool _lastIsLock;
 
@@ -176,12 +180,6 @@ namespace FluentOsdPro
 
             _exitFinalizeTimer = new DispatcherTimer(DispatcherPriority.Render);
             _exitFinalizeTimer.Tick += OnExitFinalizeTick;
-
-            _glideTimer = new DispatcherTimer(DispatcherPriority.Render)
-            {
-                Interval = TimeSpan.FromMilliseconds(GlideIntervalMs)
-            };
-            _glideTimer.Tick += OnGlideTimerTick;
         }
 
         public bool IsCurrentlyVisible =>
@@ -249,12 +247,12 @@ namespace FluentOsdPro
             rootTg.Children.Add(_rootTranslate);
             _animRoot.RenderTransform = rootTg;
 
-            // Zero-shader dual-ring subtle vector drop shadow (razor sharp at 100%-250% DPI, 0ms GPU/CPU shader cost)
+            // 单层 macOS Sonoma 质感实心/磨砂圆角方块：20 DIP 精致体量 + 1px 高光描边 + 双层柔影
             _shadowOuter = new Border
             {
                 Width = BadgeVisualSizeDip + 4.0,
                 Height = BadgeVisualSizeDip + 4.0,
-                CornerRadius = new CornerRadius(8.0),
+                CornerRadius = new CornerRadius(7.8),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 1.5, 0, 0),
@@ -265,7 +263,7 @@ namespace FluentOsdPro
             {
                 Width = BadgeVisualSizeDip + 2.0,
                 Height = BadgeVisualSizeDip + 2.0,
-                CornerRadius = new CornerRadius(7.0),
+                CornerRadius = new CornerRadius(6.8),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0.8, 0, 0),
@@ -276,22 +274,22 @@ namespace FluentOsdPro
             {
                 Width = BadgeVisualSizeDip,
                 Height = BadgeVisualSizeDip,
-                CornerRadius = new CornerRadius(6.0),
+                CornerRadius = new CornerRadius(5.8),
                 BorderThickness = new Thickness(1.0),
-                Padding = new Thickness(2.0),
+                Padding = new Thickness(0),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 SnapsToDevicePixels = true,
+                RenderTransformOrigin = new Point(0.5, 0.5),
                 IsHitTestVisible = false
             };
 
             _iconBadge = new Border
             {
-                Width = 20.0,
-                Height = 20.0,
-                CornerRadius = new CornerRadius(4.5),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
                 SnapsToDevicePixels = true,
                 RenderTransformOrigin = new Point(0.5, 0.5),
                 IsHitTestVisible = false
@@ -308,10 +306,10 @@ namespace FluentOsdPro
             FontFamily cjkFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI, Microsoft YaHei");
             _iconText = new TextBlock
             {
-                Text = "中",
+                Text = "拼",
                 FontFamily = cjkFont,
-                FontSize = 11.8,
-                FontWeight = FontWeights.Bold,
+                FontSize = 11.2,
+                FontWeight = FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
@@ -320,8 +318,8 @@ namespace FluentOsdPro
 
             _lockSymbol = new Viewbox
             {
-                Width = 14.0,
-                Height = 14.0,
+                Width = 12.0,
+                Height = 12.0,
                 Stretch = Stretch.Uniform,
                 Visibility = Visibility.Collapsed,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -364,10 +362,43 @@ namespace FluentOsdPro
             Content = _hostGrid;
         }
 
-        private void UpdateBadgeScaleBounds()
+        /// <summary>
+        /// 结合所在显示器的逻辑分辨率密度、当前文本光标行高与用户缩放比例自动计算最协调的徽章尺寸。
+        /// </summary>
+        private void UpdateBadgeScaleBounds(ExactCaretAnchor anchor, bool reuseExistingScale = false)
         {
-            double rawScale = AppSettings.Current.OsdScalePercent / 100.0;
-            double scale = rawScale < 0.85 ? 0.85 : (rawScale > 1.45 ? 1.45 : rawScale);
+            double adaptiveFactor = _lastAdaptiveScale;
+            if (!reuseExistingScale && (anchor.XPx != 0 || anchor.YPx != 0))
+            {
+                OsdPlacementService.GetMonitorGeometryFromPhysicalPoint(
+                    anchor.XPx,
+                    anchor.YPx,
+                    out OsdPlacementService.Win32Rect monPx,
+                    out _,
+                    out _,
+                    out double monDpiY);
+
+                double dpiY = monDpiY > 0 ? monDpiY : 1.0;
+                double monHeightDip = Math.Max(400.0, (monPx.Bottom - monPx.Top) / dpiY);
+                double caretHeightDip = anchor.HeightPx > 0 ? (anchor.HeightPx / dpiY) : 18.0;
+
+                // 紧凑高缩放屏 (如 1536x960 @ 250%) 保持 0.96 精致体量，大逻辑桌面 (1440+ DIP) 平滑微增至 1.10
+                double screenT = Math.Max(0.0, Math.Min(1.0, (monHeightDip - 980.0) / 380.0));
+                double screenFactor = 0.96 + (screenT * 0.14);
+
+                // 普通正文 (<= 22 DIP) 稳定不变，仅在超大字号标题输入框 (22..40 DIP) 温和跟随放大最多 16%
+                double caretT = Math.Max(0.0, Math.Min(1.0, (caretHeightDip - 22.0) / 18.0));
+                double caretFactor = 1.0 + (caretT * 0.16);
+
+                adaptiveFactor = screenFactor * caretFactor;
+                _lastAdaptiveScale = adaptiveFactor;
+            }
+
+            double userScale = AppSettings.Current.OsdScalePercent / 100.0;
+            double scale = userScale * adaptiveFactor;
+            if (scale < 0.80) scale = 0.80;
+            if (scale > 1.55) scale = 1.55;
+
             if (_surfaceLayoutScale != null)
             {
                 _surfaceLayoutScale.ScaleX = scale;
@@ -456,7 +487,7 @@ namespace FluentOsdPro
 
             _hideTimer.Stop();
             _exitFinalizeTimer.Stop();
-            _glideTimer.Stop();
+            StopSpringGlide();
             if (_hwndSource != null)
             {
                 _hwndSource.RemoveHook(WindowMessageHook);
@@ -494,38 +525,37 @@ namespace FluentOsdPro
             bool isLight = !isDark;
             Color accentColor = ThemeService.GetAccentColor();
 
-            Color surfaceBase = ThemeService.GetOsdSurfaceColor(
-                isDark,
-                isLight ? Color.FromRgb(0xF6, 0xF8, 0xFC) : Color.FromRgb(0x24, 0x26, 0x2B));
-
-            // Keep outer 3px Mica rim crisp and translucent while honoring user's transparency preference
             int transparencyPct = Math.Max(0, Math.Min(100, AppSettings.Current.OsdTransparency));
-            byte rimAlpha = (byte)Math.Max(185, Math.Min(245, (int)Math.Round(245.0 - (transparencyPct * 0.55))));
-
-            _cardBorder.Background = CreateFrozenBrush(Color.FromArgb(rimAlpha, surfaceBase.R, surfaceBase.G, surfaceBase.B));
-            _cardBorder.BorderBrush = CreateFrozenBrush(isLight
-                ? Color.FromArgb(0x26, 0x00, 0x00, 0x00)
-                : Color.FromArgb(0x2C, 0xFF, 0xFF, 0xFF));
+            byte accentAlpha = (byte)Math.Max(234, Math.Min(255, (int)Math.Round(255.0 - (transparencyPct * 0.18))));
+            byte neutralAlpha = (byte)Math.Max(226, Math.Min(252, (int)Math.Round(252.0 - (transparencyPct * 0.24))));
 
             _shadowOuter.Background = CreateFrozenBrush(isLight
-                ? Color.FromArgb(0x0D, 0x00, 0x00, 0x00)
-                : Color.FromArgb(0x22, 0x00, 0x00, 0x00));
+                ? Color.FromArgb(0x14, 0x00, 0x00, 0x00)
+                : Color.FromArgb(0x2E, 0x00, 0x00, 0x00));
             _shadowInner.Background = CreateFrozenBrush(isLight
-                ? Color.FromArgb(0x16, 0x00, 0x00, 0x00)
-                : Color.FromArgb(0x32, 0x00, 0x00, 0x00));
+                ? Color.FromArgb(0x20, 0x00, 0x00, 0x00)
+                : Color.FromArgb(0x40, 0x00, 0x00, 0x00));
 
             Color glyphContrast = TaskbarMicaSync.IsColorLight(accentColor)
                 ? Color.FromRgb(0x14, 0x14, 0x16)
                 : Color.FromRgb(0xFF, 0xFF, 0xFF);
 
-            _activeAccentBrush = CreateFrozenBrush(accentColor);
+            _activeAccentBrush = CreateFrozenBrush(Color.FromArgb(accentAlpha, accentColor.R, accentColor.G, accentColor.B));
+            _activeBorderBrush = CreateFrozenBrush(Color.FromArgb(isLight ? (byte)0x38 : (byte)0x52, 0xFF, 0xFF, 0xFF));
             _activeBadgeFgBrush = CreateFrozenBrush(glyphContrast);
-            _dimmedBadgeBgBrush = CreateFrozenBrush(isLight
-                ? Color.FromArgb(0x20, 0x14, 0x14, 0x16)
-                : Color.FromArgb(0x2C, 0xFF, 0xFF, 0xFF));
-            _dimmedForegroundBrush = CreateFrozenBrush(isLight
-                ? Color.FromArgb(0xC8, 0x14, 0x14, 0x16)
-                : Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF));
+
+            // 亮色中性卡片使用微冷雾灰 (#EEF2F7) + 明确边框避免在纯白编辑器上隐身；
+            // 暗色中性卡片提亮至高级炭灰 (#3A404B) + 亮玻璃边避免在纯黑编辑器上融化。
+            Color neutralSurface = isLight
+                ? Color.FromRgb(0xEE, 0xF2, 0xF7)
+                : Color.FromRgb(0x3A, 0x40, 0x4B);
+            _neutralCardBgBrush = CreateFrozenBrush(Color.FromArgb(neutralAlpha, neutralSurface.R, neutralSurface.G, neutralSurface.B));
+            _neutralBorderBrush = CreateFrozenBrush(isLight
+                ? Color.FromArgb(0x3A, 0x00, 0x00, 0x00)
+                : Color.FromArgb(0x4D, 0xFF, 0xFF, 0xFF));
+            _neutralForegroundBrush = CreateFrozenBrush(isLight
+                ? Color.FromRgb(0x1A, 0x1D, 0x21)
+                : Color.FromRgb(0xFF, 0xFF, 0xFF));
 
             ApplyVisualStateColors(_lastStateEnabled, _lastIsLock);
         }
@@ -535,19 +565,23 @@ namespace FluentOsdPro
             _lastStateEnabled = isEnabled;
             _lastIsLock = isLock;
 
+            bool useAccentFill = isLock
+                ? isEnabled
+                : (isEnabled || AppSettings.Current.BadgeColorMode == ImeBadgeColorMode.UnifiedAccent);
+
+            _cardBorder.Background = useAccentFill ? _activeAccentBrush : _neutralCardBgBrush;
+            _cardBorder.BorderBrush = useAccentFill ? _activeBorderBrush : _neutralBorderBrush;
+            SolidColorBrush fg = useAccentFill ? _activeBadgeFgBrush : _neutralForegroundBrush;
+
             if (isLock)
             {
-                _iconBadge.Background = isEnabled ? _activeAccentBrush : _dimmedBadgeBgBrush;
-                SolidColorBrush fg = isEnabled ? _activeBadgeFgBrush : _dimmedForegroundBrush;
                 _lockBodyPath.Fill = fg;
                 _lockDotPath.Fill = fg;
                 _lockShacklePath.Fill = fg;
             }
             else
             {
-                // Both Chinese and English modes keep the crisp wallpaper-derived accent tile for instant glanceability
-                _iconBadge.Background = _activeAccentBrush;
-                _iconText.Foreground = _activeBadgeFgBrush;
+                _iconText.Foreground = fg;
             }
         }
 
@@ -567,7 +601,7 @@ namespace FluentOsdPro
 
             TaskbarMicaSync.RefreshIfNeeded();
             ApplyTheme();
-            UpdateBadgeScaleBounds();
+            UpdateBadgeScaleBounds(anchor, reuseExistingScale: reuseLockedPlacement);
 
             bool wasActivelyVisible = _phase == BadgePhase.Visible;
             bool wasExiting = _phase == BadgePhase.Exiting;
@@ -577,7 +611,6 @@ namespace FluentOsdPro
             _shownAtTickMs = Program.MonotonicTickMs();
             _exitFinalizeTimer.Stop();
             _hideTimer.Stop();
-            _glideTimer.Stop();
 
             _iconText.Text = badgeGlyph ?? string.Empty;
             _lockSymbol.Visibility = isLock ? Visibility.Visible : Visibility.Collapsed;
@@ -646,6 +679,7 @@ namespace FluentOsdPro
                 }
                 else
                 {
+                    StopSpringGlide();
                     _glideToLeftDip = _badgeLeftDip;
                     _glideToTopDip = _badgeTopDip;
                     ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: true);
@@ -661,6 +695,7 @@ namespace FluentOsdPro
             }
 
             int seq = ++_animSeq;
+            StopSpringGlide();
             _glideToLeftDip = _badgeLeftDip;
             _glideToTopDip = _badgeTopDip;
 
@@ -708,7 +743,7 @@ namespace FluentOsdPro
 
         public void RepositionPassiveCaret(ExactCaretAnchor anchor)
         {
-            if (!_isPassive || _phase != BadgePhase.Visible)
+            if (_phase != BadgePhase.Visible)
             {
                 return;
             }
@@ -745,7 +780,7 @@ namespace FluentOsdPro
             }
             else
             {
-                _glideTimer.Stop();
+                StopSpringGlide();
                 _badgeLeftDip = targetLeft;
                 _badgeTopDip = targetTop;
                 _glideToLeftDip = targetLeft;
@@ -754,43 +789,83 @@ namespace FluentOsdPro
             }
         }
 
+        /// <summary>
+        /// 启动或无级更新 VSync 临界阻尼弹簧目标位置，连续移动光标时保持速度连续零卡顿。
+        /// </summary>
         private void StartSmoothGlide(double targetLeftDip, double targetTopDip)
         {
-            _glideFromLeftDip = _badgeLeftDip;
-            _glideFromTopDip = _badgeTopDip;
             _glideToLeftDip = targetLeftDip;
             _glideToTopDip = targetTopDip;
-            _glideStartTickMs = Program.MonotonicTickMs();
-            if (!_glideTimer.IsEnabled)
+            if (!_springActive)
             {
-                _glideTimer.Start();
+                _springActive = true;
+                _springLastTickMs = Program.MonotonicTickMs();
+                _springVelX = 0.0;
+                _springVelY = 0.0;
+                CompositionTarget.Rendering += OnSpringRendering;
             }
         }
 
-        private void OnGlideTimerTick(object sender, EventArgs e)
+        private void StopSpringGlide()
         {
-            if (_phase != BadgePhase.Visible)
+            if (_springActive)
             {
-                _glideTimer.Stop();
+                _springActive = false;
+                CompositionTarget.Rendering -= OnSpringRendering;
+            }
+            _springVelX = 0.0;
+            _springVelY = 0.0;
+        }
+
+        private void OnSpringRendering(object sender, EventArgs e)
+        {
+            if (!_springActive || _phase != BadgePhase.Visible)
+            {
+                StopSpringGlide();
                 return;
             }
 
-            double elapsed = Math.Max(0.0, Program.MonotonicTickMs() - _glideStartTickMs);
-            double t = Math.Min(1.0, elapsed / FollowGlideMs);
-            // Smooth CubicEase EaseOut: 1 - (1 - t)^3
-            double inv = 1.0 - t;
-            double eased = 1.0 - (inv * inv * inv);
+            long now = Program.MonotonicTickMs();
+            double dt = (now - _springLastTickMs) / 1000.0;
+            _springLastTickMs = now;
+            if (dt <= 0.0005)
+            {
+                return;
+            }
+            if (dt > 0.05)
+            {
+                dt = 0.05;
+            }
 
-            _badgeLeftDip = _glideFromLeftDip + ((_glideToLeftDip - _glideFromLeftDip) * eased);
-            _badgeTopDip = _glideFromTopDip + ((_glideToTopDip - _glideFromTopDip) * eased);
-            ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: false);
+            // 临界阻尼弹簧解析步进：x(t) = (x0 + (v0 + w*x0)*t) * exp(-w*t)，任意帧率下绝对稳定无过冲
+            double exp = Math.Exp(-SpringOmega * dt);
 
-            if (t >= 1.0)
+            double dx = _badgeLeftDip - _glideToLeftDip;
+            double tempX = _springVelX + (SpringOmega * dx);
+            double nextDx = (dx + (tempX * dt)) * exp;
+            _springVelX = (_springVelX - (tempX * SpringOmega * dt)) * exp;
+            _badgeLeftDip = _glideToLeftDip + nextDx;
+
+            double dy = _badgeTopDip - _glideToTopDip;
+            double tempY = _springVelY + (SpringOmega * dy);
+            double nextDy = (dy + (tempY * dt)) * exp;
+            _springVelY = (_springVelY - (tempY * SpringOmega * dt)) * exp;
+            _badgeTopDip = _glideToTopDip + nextDy;
+
+            bool settled = Math.Abs(nextDx) < SpringSettlePosDip &&
+                           Math.Abs(nextDy) < SpringSettlePosDip &&
+                           Math.Abs(_springVelX) < SpringSettleVelDipPerSec &&
+                           Math.Abs(_springVelY) < SpringSettleVelDipPerSec;
+            if (settled)
             {
                 _badgeLeftDip = _glideToLeftDip;
                 _badgeTopDip = _glideToTopDip;
-                _glideTimer.Stop();
+                ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: false);
+                StopSpringGlide();
+                return;
             }
+
+            ApplyNativeCanvasPosition(_badgeLeftDip, _badgeTopDip, ensureShown: false);
         }
 
         public void HidePassiveNow(string reason)
@@ -920,7 +995,7 @@ namespace FluentOsdPro
         private void StartFastExit(double durationMs)
         {
             _hideTimer.Stop();
-            _glideTimer.Stop();
+            StopSpringGlide();
             _animSeq++;
 
             bool animate = AppSettings.Current.StatusOsdAnimationStyle != OsdAnimationStyle.None;
@@ -984,7 +1059,7 @@ namespace FluentOsdPro
             _animSeq++;
             _hideTimer.Stop();
             _exitFinalizeTimer.Stop();
-            _glideTimer.Stop();
+            StopSpringGlide();
             _phase = BadgePhase.Hidden;
             _isPassive = false;
             Program.StopPassiveCaretFollow();

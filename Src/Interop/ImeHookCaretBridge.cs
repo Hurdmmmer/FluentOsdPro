@@ -389,7 +389,7 @@ namespace FluentOsdPro
                     return false;
                 }
 
-                string srcName = rec.SourceKind == 1 ? "ImmComp" : (rec.SourceKind == 2 ? "ImmCand" : "LocalCaret");
+                string srcName = FormatSourceKindName(rec.SourceKind);
                 anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretHeight, "ImeHook_Follow_" + srcName);
                 return true;
             }
@@ -651,13 +651,24 @@ namespace FluentOsdPro
                     return false;
                 }
 
-                string srcName = rec.SourceKind == 1 ? "ImmComp" : (rec.SourceKind == 2 ? "ImmCand" : "LocalCaret");
+                string srcName = FormatSourceKindName(rec.SourceKind);
                 string modeName = isLiveExplicit
                     ? "ImeHook_Live_" + srcName
                     : (isAppSwitchRestore ? "ImeHook_AppSwitchRestore_" + srcName : "ImeHook_ReuseRecent_" + srcName);
                 anchor = new ExactCaretAnchor(fg, xPx, yPx, rec.CaretHeight, modeName);
                 diagnostic = modeName + "(age=" + ageMs + "ms," + stats + ")";
                 return true;
+            }
+        }
+
+        private static string FormatSourceKindName(int sourceKind)
+        {
+            switch (sourceKind)
+            {
+                case 1: return "ImmComp";
+                case 2: return "ImmCand";
+                case 4: return "TsfGetTextExt";
+                default: return "LocalCaret";
             }
         }
 

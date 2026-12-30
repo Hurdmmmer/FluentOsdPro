@@ -2,10 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Automation;
-using System.Windows.Automation.Text;
 using System.Windows.Media;
 
 namespace FluentOsdPro
@@ -63,7 +62,11 @@ namespace FluentOsdPro
         private const int UiaTextPattern2Id = 10024;
         private const int UiaBoundingRectanglePropertyId = 30001;
         private const int UiaControlTypePropertyId = 30003;
+        private const int UiaHasKeyboardFocusPropertyId = 30008;
+        private const int UiaIsPasswordPropertyId = 30019;
         private const int UiaIsReadOnlyAttributeId = 40015;
+        private const uint GaRoot = 2;
+        private const long PerWindowWarmupCooldownMs = 30000L;
         private const double BottomScreenMinMarginDip = 28.0;
         private const double AboveTaskbarGapDip = 18.0;
         private const double CornerMarginDip = 24.0;
@@ -91,8 +94,37 @@ namespace FluentOsdPro
         private static long _caretInvalidationVersion = 1;
         private static int _passiveMsaaMissStreak;
         private static IntPtr _passiveFollowLastFg;
+        private static IntPtr _lastWinEventCaretFg;
+        private static long _lastWinEventCaretTick = -10000L;
+        private static readonly Dictionary<IntPtr, long> _lastWarmupTickByHwnd = new Dictionary<IntPtr, long>();
+        private static readonly HashSet<IntPtr> _uiaPreferredWindows = new HashSet<IntPtr>();
         private static readonly uint OwnProcessId = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         private static readonly object _caretCacheLock = new object();
+
+        // 常驻单例 MTA UIA 工作线程状态：进程生命周期内仅初始化一次 CUIAutomation8 与 CacheRequest，避免重复 COM 建毁
+        private static readonly object _uiaWorkerLock = new object();
+        private static Thread _uiaWorkerThread;
+        private static AutoResetEvent _uiaWorkReadyEvent;
+        private static ManualResetEventSlim _uiaWorkDoneEvent;
+        private static volatile bool _uiaWorkerStopping;
+        private static Func<IntPtr, IntPtr, bool> _pendingUiaWork;
+        private static bool _pendingUiaWorkResult;
+        private static readonly object _uiaCallGate = new object();
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ComCreateCacheRequestDelegate(IntPtr thisPtr, out IntPtr cacheRequest);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ComGetFocusedElementBuildCacheDelegate(IntPtr thisPtr, IntPtr cacheRequest, out IntPtr element);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ComCacheRequestAddPropertyDelegate(IntPtr thisPtr, int propertyId);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ComCacheRequestAddPatternDelegate(IntPtr thisPtr, int patternId);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ComGetCachedPatternDelegate(IntPtr thisPtr, int patternId, out IntPtr patternObj);
 
         public static long CaretInvalidationVersion => System.Threading.Interlocked.Read(ref _caretInvalidationVersion);
 
@@ -223,6 +255,13 @@ namespace FluentOsdPro
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -774,6 +813,325 @@ namespace FluentOsdPro
         }
 
         /// <summary>
+        /// 退出时释放常驻 MTA UIA 线程及单例 CUIAutomation8 / CacheRequest COM 句柄。
+        /// </summary>
+        public static void Shutdown()
+        {
+            Thread worker;
+            lock (_uiaWorkerLock)
+            {
+                _uiaWorkerStopping = true;
+                worker = _uiaWorkerThread;
+                _uiaWorkReadyEvent?.Set();
+            }
+
+            if (worker != null && worker.IsAlive)
+            {
+                try { worker.Join(300); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// 响应系统主动推送的 EVENT_OBJECT_LOCATIONCHANGE(OBJID_CARET) 事件，以亚毫秒开销采集并刷新热缓存。
+        /// </summary>
+        public static bool TryCaptureLiveCaretFromWinEvent(IntPtr caretHwnd, uint eventThread, out ExactCaretAnchor anchor)
+        {
+            anchor = default;
+            if (caretHwnd == IntPtr.Zero || !IsWindow(caretHwnd))
+            {
+                return false;
+            }
+
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            IntPtr root = GetAncestor(caretHwnd, GaRoot);
+            if (root == IntPtr.Zero)
+            {
+                root = caretHwnd;
+            }
+
+            if (root != fg || !GetWindowRect(fg, out Win32Rect fgRect))
+            {
+                return false;
+            }
+
+            int xPx = 0;
+            int yPx = 0;
+            int hPx = 20;
+            string strategy = string.Empty;
+
+            if (eventThread != 0)
+            {
+                GuiThreadInfo guiInfo = new GuiThreadInfo { cbSize = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+                if (GetGUIThreadInfo(eventThread, ref guiInfo) && guiInfo.hwndCaret != IntPtr.Zero)
+                {
+                    int cw = guiInfo.rcCaret.Right - guiInfo.rcCaret.Left;
+                    int ch = guiInfo.rcCaret.Bottom - guiInfo.rcCaret.Top;
+                    if (ch > 0 || cw > 0 || guiInfo.rcCaret.Left > 0 || guiInfo.rcCaret.Top > 0)
+                    {
+                        Win32Point pt = new Win32Point { X = guiInfo.rcCaret.Left, Y = guiInfo.rcCaret.Top };
+                        if (ClientToScreen(guiInfo.hwndCaret, ref pt) &&
+                            IsReasonableCaretPoint(pt.X, pt.Y, ref fgRect))
+                        {
+                            xPx = pt.X;
+                            yPx = pt.Y;
+                            hPx = ch > 2 && ch < 120 ? ch : 20;
+                            strategy = "Win32Caret";
+                        }
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(strategy) &&
+                TryGetMsaaCaretRect(caretHwnd, ref fgRect, out xPx, out yPx, out hPx))
+            {
+                strategy = "MsaaCaret";
+            }
+
+            if (string.IsNullOrEmpty(strategy))
+            {
+                return false;
+            }
+
+            long now = Program.MonotonicTickMs();
+            lock (_caretCacheLock)
+            {
+                _lastCaretLookupFg = fg;
+                _lastCaretLookupTick = now;
+                _lastCaretLookupSuccess = true;
+                _lastCaretXPx = xPx;
+                _lastCaretYPx = yPx;
+                _lastCaretHeightPx = hPx;
+                _lastCaretStrategy = strategy;
+                _lastWinEventCaretFg = fg;
+                _lastWinEventCaretTick = now;
+                _uiaPreferredWindows.Remove(fg);
+            }
+
+            ImeHookCaretBridge.MarkWindowAsStandardCaret(fg);
+            anchor = new ExactCaretAnchor(fg, xPx, yPx, hPx, strategy);
+            return true;
+        }
+
+        /// <summary>
+        /// 判断指定前台窗口近期是否正由系统 WinEvent(OBJID_CARET) 持续推流光标坐标。
+        /// </summary>
+        public static bool HasRecentWinEventCaretForWindow(IntPtr fg, long maxAgeMs)
+        {
+            if (fg == IntPtr.Zero) return false;
+            long now = Program.MonotonicTickMs();
+            lock (_caretCacheLock)
+            {
+                return _lastWinEventCaretFg == fg &&
+                       now >= _lastWinEventCaretTick &&
+                       (now - _lastWinEventCaretTick) <= maxAgeMs;
+            }
+        }
+
+        private static bool RunOnPersistentUiaWorker(Func<IntPtr, IntPtr, bool> work, int timeoutMs)
+        {
+            if (work == null || _uiaWorkerStopping)
+            {
+                return false;
+            }
+
+            EnsureUiaWorkerStarted();
+
+            lock (_uiaCallGate)
+            {
+                if (_uiaWorkerStopping || _uiaWorkReadyEvent == null || _uiaWorkDoneEvent == null)
+                {
+                    return false;
+                }
+
+                _pendingUiaWorkResult = false;
+                _pendingUiaWork = work;
+                _uiaWorkDoneEvent.Reset();
+                _uiaWorkReadyEvent.Set();
+
+                if (_uiaWorkDoneEvent.Wait(timeoutMs))
+                {
+                    return _pendingUiaWorkResult;
+                }
+
+                return false;
+            }
+        }
+
+        private static void EnsureUiaWorkerStarted()
+        {
+            if (_uiaWorkerThread != null)
+            {
+                return;
+            }
+
+            lock (_uiaWorkerLock)
+            {
+                if (_uiaWorkerThread != null || _uiaWorkerStopping)
+                {
+                    return;
+                }
+
+                _uiaWorkReadyEvent = new AutoResetEvent(false);
+                _uiaWorkDoneEvent = new ManualResetEventSlim(false);
+                _uiaWorkerThread = new Thread(UiaWorkerThreadLoop)
+                {
+                    IsBackground = true,
+                    Name = "FluentOsd_UiaCaretWorker"
+                };
+                _uiaWorkerThread.SetApartmentState(ApartmentState.MTA);
+                _uiaWorkerThread.Start();
+            }
+        }
+
+        private static void UiaWorkerThreadLoop()
+        {
+            IntPtr uia = IntPtr.Zero;
+            IntPtr cacheReq = IntPtr.Zero;
+            try
+            {
+                Guid clsid8 = ClsidCUIAutomation8;
+                Guid iidUia = IidIUIAutomation;
+                int hr = CoCreateInstance(ref clsid8, IntPtr.Zero, ClsctxInprocServer, ref iidUia, out uia);
+                if (hr != 0 || uia == IntPtr.Zero)
+                {
+                    Guid clsidLegacy = ClsidCUIAutomation;
+                    hr = CoCreateInstance(ref clsidLegacy, IntPtr.Zero, ClsctxInprocServer, ref iidUia, out uia);
+                }
+
+                if (hr == 0 && uia != IntPtr.Zero)
+                {
+                    try
+                    {
+                        ComCreateCacheRequestDelegate createReq = GetVtableDelegate<ComCreateCacheRequestDelegate>(uia, 20);
+                        if (createReq(uia, out cacheReq) == 0 && cacheReq != IntPtr.Zero)
+                        {
+                            ComCacheRequestAddPropertyDelegate addProp = GetVtableDelegate<ComCacheRequestAddPropertyDelegate>(cacheReq, 3);
+                            ComCacheRequestAddPatternDelegate addPat = GetVtableDelegate<ComCacheRequestAddPatternDelegate>(cacheReq, 4);
+                            addProp(cacheReq, UiaControlTypePropertyId);
+                            addProp(cacheReq, UiaHasKeyboardFocusPropertyId);
+                            addProp(cacheReq, UiaIsPasswordPropertyId);
+                            addProp(cacheReq, UiaBoundingRectanglePropertyId);
+                            addPat(cacheReq, UiaValuePatternId);
+                            addPat(cacheReq, UiaTextPattern2Id);
+                            addPat(cacheReq, UiaTextPatternId);
+                        }
+                    }
+                    catch
+                    {
+                        if (cacheReq != IntPtr.Zero)
+                        {
+                            Marshal.Release(cacheReq);
+                            cacheReq = IntPtr.Zero;
+                        }
+                    }
+                }
+
+                while (!_uiaWorkerStopping)
+                {
+                    _uiaWorkReadyEvent.WaitOne();
+                    if (_uiaWorkerStopping)
+                    {
+                        break;
+                    }
+
+                    Func<IntPtr, IntPtr, bool> work = _pendingUiaWork;
+                    _pendingUiaWork = null;
+                    bool res = false;
+                    if (work != null && uia != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            res = work(uia, cacheReq);
+                        }
+                        catch
+                        {
+                            res = false;
+                        }
+                    }
+
+                    _pendingUiaWorkResult = res;
+                    _uiaWorkDoneEvent.Set();
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (cacheReq != IntPtr.Zero) Marshal.Release(cacheReq);
+                if (uia != IntPtr.Zero) Marshal.Release(uia);
+            }
+        }
+
+        private static bool IsWindowUiaPreferred(IntPtr fg)
+        {
+            lock (_caretCacheLock)
+            {
+                return _uiaPreferredWindows.Contains(fg);
+            }
+        }
+
+        private static void MarkWindowUiaPreferred(IntPtr fg, bool preferred)
+        {
+            if (fg == IntPtr.Zero) return;
+            lock (_caretCacheLock)
+            {
+                if (preferred)
+                {
+                    if (_uiaPreferredWindows.Count > 64)
+                    {
+                        _uiaPreferredWindows.RemoveWhere(h => h == IntPtr.Zero || !IsWindow(h));
+                    }
+                    _uiaPreferredWindows.Add(fg);
+                }
+                else
+                {
+                    _uiaPreferredWindows.Remove(fg);
+                }
+            }
+        }
+
+        private static bool ShouldWarmUpHwnd(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            long now = Program.MonotonicTickMs();
+            lock (_caretCacheLock)
+            {
+                if (_lastWarmupTickByHwnd.Count > 96)
+                {
+                    List<IntPtr> dead = null;
+                    foreach (KeyValuePair<IntPtr, long> kv in _lastWarmupTickByHwnd)
+                    {
+                        if (kv.Key == IntPtr.Zero || !IsWindow(kv.Key))
+                        {
+                            if (dead == null) dead = new List<IntPtr>();
+                            dead.Add(kv.Key);
+                        }
+                    }
+                    if (dead != null)
+                    {
+                        for (int i = 0; i < dead.Count; i++) _lastWarmupTickByHwnd.Remove(dead[i]);
+                    }
+                }
+
+                if (_lastWarmupTickByHwnd.TryGetValue(hwnd, out long lastTick) &&
+                    now >= lastTick &&
+                    (now - lastTick) < PerWindowWarmupCooldownMs)
+                {
+                    return false;
+                }
+
+                _lastWarmupTickByHwnd[hwnd] = now;
+                return true;
+            }
+        }
+
+        /// <summary>
         /// Proactively warms up Chromium/Electron (Kero, VS Code, Chrome, Edge) and Windows Terminal
         /// accessibility providers on all visible top-level windows at startup so that Chromium's
         /// internal ax_system_caret_ (AXSystemCaretWin) is instantiated before the user types.
@@ -1082,17 +1440,31 @@ namespace FluentOsdPro
                 return false;
             }
 
-            // 2. MSAA OBJID_CARET (works in Win32, Office, IDEA, and Chromium/Electron AXSystemCaretWin once warmed)
+            // 2. 快速通道分流：若该窗口上次已验证通过原生 UIA 定位（如 Windows Terminal），优先直达单例 UIA 通道跳过 MSAA 探测
+            int uiaTimeoutMs = isPassiveFocusBadge ? 180 : 95;
+            bool preferUiaFirst = IsWindowUiaPreferred(fg);
+            if (preferUiaFirst)
+            {
+                if (TryGetNativeUiaCaretViaWorker(focusHwnd, fg, childRenderWindows, fgRect, uiaTimeoutMs, out xPx, out yPx, out heightPx, out strategy, out bool uiaIsPassword))
+                {
+                    return true;
+                }
+                if (uiaIsPassword)
+                {
+                    return false;
+                }
+            }
+
+            // 2b. MSAA OBJID_CARET (works in Win32, Office, IDEA, and Chromium/Electron AXSystemCaretWin once warmed)
             if (TryGetMsaaCaretFromHierarchy(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out heightPx))
             {
                 ImeHookCaretBridge.MarkWindowAsStandardCaret(fg);
+                MarkWindowUiaPreferred(fg, false);
                 strategy = "MsaaCaret";
                 return true;
             }
 
-            // 2b. If MSAA caret was not immediately available (e.g., user just switched tabs or opened a new
-            //     Chrome_RenderWidgetHostHWND inside the same top-level window), warm up focusHwnd and child
-            //     render windows right now before querying UIA and re-checking MSAA.
+            // 2c. 仅对 30 秒内未预热过的渲染句柄发送一次轻量无障碍唤醒，避免每次失配反复轰炸 12 个子窗口
             if (focusHwnd != IntPtr.Zero && focusHwnd != fg)
             {
                 WarmUpSingleWindowAccessibility(focusHwnd);
@@ -1106,40 +1478,17 @@ namespace FluentOsdPro
                 }
             }
 
-            // 3. UIA (CUIAutomation8 TextPattern2::GetCaretRange + TextPattern::GetSelection + ExpandToEnclosingUnit
-            //    + Monaco/xterm.js floating IME textarea BoundingRectangle) executed on an MTA thread.
-            if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.MTA)
+            // 3. 常驻单例 MTA 原生 CUIAutomation8 (GetFocusedElementBuildCache 单次 IPC 批量抓取属性与 Pattern + 密码框静默)
+            if (!preferUiaFirst)
             {
-                if (TryGetUiaCaretOnMtaThread(focusHwnd, fg, childRenderWindows, fgRect, out xPx, out yPx, out heightPx, out strategy))
+                if (TryGetNativeUiaCaretViaWorker(focusHwnd, fg, childRenderWindows, fgRect, uiaTimeoutMs, out xPx, out yPx, out heightPx, out strategy, out bool uiaIsPassword))
                 {
+                    MarkWindowUiaPreferred(fg, true);
                     return true;
                 }
-            }
-            else
-            {
-                Win32Rect capturedFgRect = fgRect;
-                int uiaX = 0, uiaY = 0, uiaH = 20;
-                string uiaStrategy = string.Empty;
-                bool uiaFound = false;
-
-                try
+                if (uiaIsPassword)
                 {
-                    Task uiaTask = Task.Run(() =>
-                    {
-                        uiaFound = TryGetUiaCaretOnMtaThread(focusHwnd, fg, childRenderWindows, capturedFgRect, out uiaX, out uiaY, out uiaH, out uiaStrategy);
-                    });
-
-                    if (uiaTask.Wait(220) && uiaFound)
-                    {
-                        xPx = uiaX;
-                        yPx = uiaY;
-                        heightPx = uiaH;
-                        strategy = uiaStrategy;
-                        return true;
-                    }
-                }
-                catch
-                {
+                    return false;
                 }
             }
 
@@ -1147,6 +1496,7 @@ namespace FluentOsdPro
             if (TryGetMsaaCaretFromHierarchy(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out heightPx))
             {
                 ImeHookCaretBridge.MarkWindowAsStandardCaret(fg);
+                MarkWindowUiaPreferred(fg, false);
                 strategy = "MsaaCaretPostUia";
                 return true;
             }
@@ -1313,7 +1663,7 @@ namespace FluentOsdPro
 
         private static void WarmUpSingleWindowAccessibility(IntPtr hwnd)
         {
-            if (hwnd == IntPtr.Zero)
+            if (hwnd == IntPtr.Zero || !ShouldWarmUpHwnd(hwnd))
             {
                 return;
             }
@@ -1427,37 +1777,50 @@ namespace FluentOsdPro
             return false;
         }
 
-        private static bool TryGetUiaCaretOnMtaThread(
+        private static bool TryGetNativeUiaCaretViaWorker(
             IntPtr focusHwnd,
             IntPtr fg,
             List<IntPtr> childRenderWindows,
             Win32Rect fgRect,
+            int timeoutMs,
             out int xPx,
             out int yPx,
             out int heightPx,
-            out string strategy)
+            out string strategy,
+            out bool isPasswordField)
         {
-            xPx = 0;
-            yPx = 0;
-            heightPx = 20;
-            strategy = string.Empty;
+            int resX = 0, resY = 0, resH = 20;
+            string resStrat = string.Empty;
+            bool resPwd = false;
 
-            // A. Native COM CUIAutomation8 (GetCaretPosEx algorithm + Native Right-to-Left Subtree Walker for MyGoSurface / Kero)
-            if (TryGetNativeUiaCaretRect(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
+            bool ok = RunOnPersistentUiaWorker((uia, cacheReq) =>
             {
-                return true;
-            }
+                Win32Rect localRect = fgRect;
+                return TryGetNativeUiaCaretRectCore(
+                    uia,
+                    cacheReq,
+                    focusHwnd,
+                    fg,
+                    childRenderWindows,
+                    ref localRect,
+                    out resX,
+                    out resY,
+                    out resH,
+                    out resStrat,
+                    out resPwd);
+            }, timeoutMs);
 
-            // B. Managed UI Automation fallback (AutomationElement.FocusedElement)
-            if (TryGetManagedUiaCaretRect(focusHwnd, fg, childRenderWindows, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
-            {
-                return true;
-            }
-
-            return false;
+            xPx = resX;
+            yPx = resY;
+            heightPx = resH;
+            strategy = resStrat;
+            isPasswordField = resPwd;
+            return ok;
         }
 
-        private static bool TryGetNativeUiaCaretRect(
+        private static bool TryGetNativeUiaCaretRectCore(
+            IntPtr uia,
+            IntPtr cacheReq,
             IntPtr focusHwnd,
             IntPtr fg,
             List<IntPtr> childRenderWindows,
@@ -1465,65 +1828,73 @@ namespace FluentOsdPro
             out int xPx,
             out int yPx,
             out int heightPx,
-            out string strategy)
+            out string strategy,
+            out bool isPasswordField)
         {
             xPx = 0;
             yPx = 0;
             heightPx = 20;
             strategy = string.Empty;
+            isPasswordField = false;
 
-            IntPtr uia = IntPtr.Zero;
+            if (uia == IntPtr.Zero)
+            {
+                return false;
+            }
+
             IntPtr focusedEle = IntPtr.Zero;
             try
             {
-                Guid clsid8 = ClsidCUIAutomation8;
-                Guid iidUia = IidIUIAutomation;
-                int hr = CoCreateInstance(ref clsid8, IntPtr.Zero, ClsctxInprocServer, ref iidUia, out uia);
-                if (hr != 0 || uia == IntPtr.Zero)
-                {
-                    Guid clsidLegacy = ClsidCUIAutomation;
-                    hr = CoCreateInstance(ref clsidLegacy, IntPtr.Zero, ClsctxInprocServer, ref iidUia, out uia);
-                }
-
-                if (hr != 0 || uia == IntPtr.Zero)
-                {
-                    return false;
-                }
-
-                // 1) Touch child render windows (Chrome_RenderWidgetHostHWND / MyGoSurface) via ElementFromHandle (slot 6)
-                //    so lazy UIA providers wake up before GetFocusedElement
-                ComElementFromHandleDelegate elemFromHandle = GetVtableDelegate<ComElementFromHandleDelegate>(uia, 6);
-                if (childRenderWindows != null && childRenderWindows.Count > 0)
-                {
-                    for (int i = 0; i < childRenderWindows.Count; i++)
-                    {
-                        if (elemFromHandle(uia, childRenderWindows[i], out IntPtr childEle) == 0 && childEle != IntPtr.Zero)
-                        {
-                            Marshal.Release(childEle);
-                        }
-                    }
-                }
-
                 bool isMyGoFg = GetWindowClassNameSafe(fg).IndexOf("MyGo", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 GetWindowClassNameSafe(focusHwnd).IndexOf("MyGo", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                // 2) IUIAutomation::GetFocusedElement (slot 8) - primary path for Chrome, Electron, WinUI, Terminal, Qt, Avalonia
-                ComGetFocusedElementDelegate getFocused = GetVtableDelegate<ComGetFocusedElementDelegate>(uia, 8);
-                if (getFocused(uia, out focusedEle) == 0 && focusedEle != IntPtr.Zero)
+                // 1) 优先使用 GetFocusedElementBuildCache (slot 12) 通过单次 IPC 预取 ControlType / IsPassword / BoundingRect / Patterns
+                bool usedCache = false;
+                if (cacheReq != IntPtr.Zero)
                 {
-                    if (TryExtractCaretFromNativeUiaElement(focusedEle, isSubtreeChild: false, isMyGoSurface: isMyGoFg, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
+                    ComGetFocusedElementBuildCacheDelegate getFocusedCached = GetVtableDelegate<ComGetFocusedElementBuildCacheDelegate>(uia, 12);
+                    if (getFocusedCached(uia, cacheReq, out focusedEle) == 0 && focusedEle != IntPtr.Zero)
                     {
-                        return true;
+                        usedCache = true;
                     }
                 }
 
-                // 3) If GetFocusedElement returned an outer container pane/window (such as MyGoSurface in Kero),
-                //    walk the UIA subtree of focusHwnd and childRenderWindows right-to-left (bottom-up) in native COM!
+                if (focusedEle == IntPtr.Zero)
+                {
+                    ComGetFocusedElementDelegate getFocused = GetVtableDelegate<ComGetFocusedElementDelegate>(uia, 8);
+                    getFocused(uia, out focusedEle);
+                }
+
+                if (focusedEle != IntPtr.Zero)
+                {
+                    if (TryExtractCaretFromNativeUiaElement(
+                            focusedEle,
+                            isSubtreeChild: false,
+                            isMyGoSurface: isMyGoFg,
+                            useCachedProperties: usedCache,
+                            ref fgRect,
+                            out xPx,
+                            out yPx,
+                            out heightPx,
+                            out strategy,
+                            out isPasswordField))
+                    {
+                        return true;
+                    }
+
+                    if (isPasswordField)
+                    {
+                        return false;
+                    }
+                }
+
+                // 2) 若 GetFocusedElement 返回外层容器面板（如 Kero/MyGoSurface），沿原生 COM RawViewWalker (slot 16) 右至左回溯子树
                 if (focusHwnd != IntPtr.Zero &&
-                    TryWalkNativeUiaSubtreeForCaret(uia, focusHwnd, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
+                    TryWalkNativeUiaSubtreeForCaret(uia, focusHwnd, ref fgRect, out xPx, out yPx, out heightPx, out strategy, out isPasswordField))
                 {
                     return true;
                 }
+                if (isPasswordField) return false;
 
                 if (childRenderWindows != null)
                 {
@@ -1531,15 +1902,16 @@ namespace FluentOsdPro
                     {
                         IntPtr child = childRenderWindows[i];
                         if (child != IntPtr.Zero && child != focusHwnd &&
-                            TryWalkNativeUiaSubtreeForCaret(uia, child, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
+                            TryWalkNativeUiaSubtreeForCaret(uia, child, ref fgRect, out xPx, out yPx, out heightPx, out strategy, out isPasswordField))
                         {
                             return true;
                         }
+                        if (isPasswordField) return false;
                     }
                 }
 
                 if (fg != IntPtr.Zero && fg != focusHwnd &&
-                    TryWalkNativeUiaSubtreeForCaret(uia, fg, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
+                    TryWalkNativeUiaSubtreeForCaret(uia, fg, ref fgRect, out xPx, out yPx, out heightPx, out strategy, out isPasswordField))
                 {
                     return true;
                 }
@@ -1550,7 +1922,6 @@ namespace FluentOsdPro
             finally
             {
                 if (focusedEle != IntPtr.Zero) Marshal.Release(focusedEle);
-                if (uia != IntPtr.Zero) Marshal.Release(uia);
             }
 
             return false;
@@ -1563,12 +1934,14 @@ namespace FluentOsdPro
             out int xPx,
             out int yPx,
             out int heightPx,
-            out string strategy)
+            out string strategy,
+            out bool isPasswordField)
         {
             xPx = 0;
             yPx = 0;
             heightPx = 20;
             strategy = string.Empty;
+            isPasswordField = false;
 
             if (uia == IntPtr.Zero || targetHwnd == IntPtr.Zero)
             {
@@ -1583,18 +1956,19 @@ namespace FluentOsdPro
             try
             {
                 ComElementFromHandleDelegate elemFromHandle = GetVtableDelegate<ComElementFromHandleDelegate>(uia, 6);
-                ComGetRawViewWalkerDelegate getRawWalker = GetVtableDelegate<ComGetRawViewWalkerDelegate>(uia, 14);
+                // IUIAutomation::get_RawViewWalker 精确虚表槽位为 slot 16
+                ComGetRawViewWalkerDelegate getRawWalker = GetVtableDelegate<ComGetRawViewWalkerDelegate>(uia, 16);
                 if (elemFromHandle(uia, targetHwnd, out rootEle) != 0 || rootEle == IntPtr.Zero ||
                     getRawWalker(uia, out walker) != 0 || walker == IntPtr.Zero)
                 {
                     return false;
                 }
 
-                // First check rootEle itself for TextPattern / TextPattern2 (e.g., TermControl / Chrome_RenderWidgetHostHWND)
-                if (TryExtractCaretFromNativeUiaElement(rootEle, isSubtreeChild: false, isMyGoSurface: isMyGoSurface, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
+                if (TryExtractCaretFromNativeUiaElement(rootEle, isSubtreeChild: false, isMyGoSurface: isMyGoSurface, useCachedProperties: false, ref fgRect, out xPx, out yPx, out heightPx, out strategy, out isPasswordField))
                 {
                     return true;
                 }
+                if (isPasswordField) return false;
 
                 ComTreeWalkerNavigateDelegate getLastChild = GetVtableDelegate<ComTreeWalkerNavigateDelegate>(walker, 5);
                 ComTreeWalkerNavigateDelegate getPrevSibling = GetVtableDelegate<ComTreeWalkerNavigateDelegate>(walker, 7);
@@ -1627,9 +2001,8 @@ namespace FluentOsdPro
                             stack.Push(chLast);
                         }
 
-                        if (TryExtractCaretFromNativeUiaElement(curr, isSubtreeChild: true, isMyGoSurface: isMyGoSurface, ref fgRect, out int cx, out int cy, out int ch, out string strat))
+                        if (TryExtractCaretFromNativeUiaElement(curr, isSubtreeChild: true, isMyGoSurface: isMyGoSurface, useCachedProperties: false, ref fgRect, out int cx, out int cy, out int ch, out string strat, out bool childIsPwd))
                         {
-                            // Exact text range or focused/Edit/ValuePattern input box wins immediately
                             if (!string.Equals(strat, "MyGoWorkspaceInputBox", StringComparison.Ordinal))
                             {
                                 xPx = cx;
@@ -1647,6 +2020,11 @@ namespace FluentOsdPro
                                 bestFallbackH = ch;
                                 bestFallbackStrat = strat;
                             }
+                        }
+                        else if (childIsPwd)
+                        {
+                            isPasswordField = true;
+                            return false;
                         }
                     }
                     finally
@@ -1685,54 +2063,60 @@ namespace FluentOsdPro
             IntPtr uiaEle,
             bool isSubtreeChild,
             bool isMyGoSurface,
+            bool useCachedProperties,
             ref Win32Rect fgRect,
             out int xPx,
             out int yPx,
             out int heightPx,
-            out string strategy)
+            out string strategy,
+            out bool isPasswordField)
         {
             xPx = 0;
             yPx = 0;
             heightPx = 20;
             strategy = string.Empty;
+            isPasswordField = false;
 
             if (uiaEle == IntPtr.Zero)
             {
                 return false;
             }
 
+            // 密码框静默保护：get_CachedIsPassword (slot 67) / get_CurrentIsPassword (slot 35)
+            ComGetCurrentBoolPropertyDelegate getIsPwd = GetVtableDelegate<ComGetCurrentBoolPropertyDelegate>(uiaEle, useCachedProperties ? 67 : 35);
+            if (getIsPwd(uiaEle, out int isPwdVal) == 0 && isPwdVal != 0)
+            {
+                isPasswordField = true;
+                return false;
+            }
+
             int hasFocus = 1;
             if (isSubtreeChild)
             {
-                // IUIAutomationElement::get_CurrentHasKeyboardFocus is vtable slot 26
-                ComGetCurrentBoolPropertyDelegate getFocus = GetVtableDelegate<ComGetCurrentBoolPropertyDelegate>(uiaEle, 26);
+                ComGetCurrentBoolPropertyDelegate getFocus = GetVtableDelegate<ComGetCurrentBoolPropertyDelegate>(uiaEle, useCachedProperties ? 58 : 26);
                 getFocus(uiaEle, out hasFocus);
             }
 
-            ComGetCurrentControlTypeDelegate getControlType = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(uiaEle, 21);
+            ComGetCurrentControlTypeDelegate getControlType = GetVtableDelegate<ComGetCurrentControlTypeDelegate>(uiaEle, useCachedProperties ? 53 : 21);
             int controlTypeId = 0;
             bool hasControlType = getControlType(uiaEle, out controlTypeId) == 0;
             bool isTerminalHost = GetWindowClassNameSafe(GetForegroundWindow()).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
 
-            // macOS / InputSourcePro rule: reject non-editable UI controls (Hyperlink, Static Text, Button, TabItem, ListItem, Image, etc.)
-            // Exception: Windows Terminal's TermControl exposes itself as ControlType.Text (50020) with a live TextPattern selection caret.
             if (hasControlType && !isTerminalHost && IsNonEditableUiaControlType(controlTypeId))
             {
                 return false;
             }
 
-            ComGetCurrentPatternDelegate getPattern = GetVtableDelegate<ComGetCurrentPatternDelegate>(uiaEle, 16);
+            ComGetCurrentPatternDelegate getPattern = GetVtableDelegate<ComGetCurrentPatternDelegate>(uiaEle, useCachedProperties ? 17 : 16);
             bool hasTextPattern = false;
             bool hasValuePattern = false;
             bool isValueReadOnly = false;
 
-            // Check ValuePattern + IsReadOnly FIRST (Chrome/Edge hyperlinks expose ValuePattern with IsReadOnly=true!)
             if (getPattern(uiaEle, UiaValuePatternId, out IntPtr valPattern) == 0 && valPattern != IntPtr.Zero)
             {
                 hasValuePattern = true;
                 try
                 {
-                    // IUIAutomationValuePattern::get_CurrentIsReadOnly is vtable slot 5
                     ComValuePatternGetIsReadOnlyDelegate getRo = GetVtableDelegate<ComValuePatternGetIsReadOnlyDelegate>(valPattern, 5);
                     if (getRo(valPattern, out int roVal) == 0 && roVal != 0)
                     {
@@ -1753,7 +2137,7 @@ namespace FluentOsdPro
                 }
             }
 
-            // 1) IUIAutomationTextPattern2::GetCaretRange (UIA_TextPattern2Id = 10024, slot 10)
+            // 1) IUIAutomationTextPattern2::GetCaretRange (slot 10)
             if (getPattern(uiaEle, UiaTextPattern2Id, out IntPtr textPattern2) == 0 && textPattern2 != IntPtr.Zero)
             {
                 hasTextPattern = true;
@@ -1785,56 +2169,55 @@ namespace FluentOsdPro
                 }
             }
 
-                // 2) IUIAutomationTextPattern::GetSelection (UIA_TextPatternId = 10014, slot 5)
-                if (getPattern(uiaEle, UiaTextPatternId, out IntPtr textPattern) == 0 && textPattern != IntPtr.Zero)
+            // 2) IUIAutomationTextPattern::GetSelection (slot 5)
+            if (getPattern(uiaEle, UiaTextPatternId, out IntPtr textPattern) == 0 && textPattern != IntPtr.Zero)
+            {
+                hasTextPattern = true;
+                try
                 {
-                    hasTextPattern = true;
-                    try
+                    ComGetSelectionDelegate getSelection = GetVtableDelegate<ComGetSelectionDelegate>(textPattern, 5);
+                    if (getSelection(textPattern, out IntPtr rangeArray) == 0 && rangeArray != IntPtr.Zero)
                     {
-                        ComGetSelectionDelegate getSelection = GetVtableDelegate<ComGetSelectionDelegate>(textPattern, 5);
-                        if (getSelection(textPattern, out IntPtr rangeArray) == 0 && rangeArray != IntPtr.Zero)
+                        try
                         {
-                            try
+                            ComRangeArrayGetLengthDelegate getLength = GetVtableDelegate<ComRangeArrayGetLengthDelegate>(rangeArray, 3);
+                            if (getLength(rangeArray, out int length) == 0 && length > 0)
                             {
-                                ComRangeArrayGetLengthDelegate getLength = GetVtableDelegate<ComRangeArrayGetLengthDelegate>(rangeArray, 3);
-                                if (getLength(rangeArray, out int length) == 0 && length > 0)
+                                ComRangeArrayGetElementDelegate getElement = GetVtableDelegate<ComRangeArrayGetElementDelegate>(rangeArray, 4);
+                                if (getElement(rangeArray, 0, out IntPtr selectionRange) == 0 && selectionRange != IntPtr.Zero)
                                 {
-                                    ComRangeArrayGetElementDelegate getElement = GetVtableDelegate<ComRangeArrayGetElementDelegate>(rangeArray, 4);
-                                    if (getElement(rangeArray, 0, out IntPtr selectionRange) == 0 && selectionRange != IntPtr.Zero)
+                                    try
                                     {
-                                        try
+                                        bool rangeReadOnly = !isTerminalHost && IsNativeTextRangeReadOnly(selectionRange);
+                                        if (!rangeReadOnly &&
+                                            (!isSubtreeChild || hasFocus != 0 || isTerminalHost || isMyGoSurface) &&
+                                            TryExtractCaretFromNativeTextRange(selectionRange, ref fgRect, out xPx, out yPx, out heightPx))
                                         {
-                                            bool rangeReadOnly = !isTerminalHost && IsNativeTextRangeReadOnly(selectionRange);
-                                            if (!rangeReadOnly &&
-                                                (!isSubtreeChild || hasFocus != 0 || isTerminalHost || isMyGoSurface) &&
-                                                TryExtractCaretFromNativeTextRange(selectionRange, ref fgRect, out xPx, out yPx, out heightPx))
-                                            {
-                                                strategy = "NativeUia8_TextPattern";
-                                                return true;
-                                            }
+                                            strategy = "NativeUia8_TextPattern";
+                                            return true;
                                         }
-                                        finally
-                                        {
-                                            Marshal.Release(selectionRange);
-                                        }
+                                    }
+                                    finally
+                                    {
+                                        Marshal.Release(selectionRange);
                                     }
                                 }
                             }
-                            finally
-                            {
-                                Marshal.Release(rangeArray);
-                            }
+                        }
+                        finally
+                        {
+                            Marshal.Release(rangeArray);
                         }
                     }
-                    finally
-                    {
-                        Marshal.Release(textPattern);
-                    }
                 }
+                finally
+                {
+                    Marshal.Release(textPattern);
+                }
+            }
 
-            // 3) Check element's own CurrentBoundingRectangle (slot 43) ONLY for genuinely editable controls
-            //    (Monaco .inputarea / xterm.js .xterm-helper-textarea / editable Edit controls with IsReadOnly == false)
-            ComGetCurrentBoundingRectDelegate getBoundingRect = GetVtableDelegate<ComGetCurrentBoundingRectDelegate>(uiaEle, 43);
+            // 3) get_CachedBoundingRectangle (slot 75) / get_CurrentBoundingRectangle (slot 43)
+            ComGetCurrentBoundingRectDelegate getBoundingRect = GetVtableDelegate<ComGetCurrentBoundingRectDelegate>(uiaEle, useCachedProperties ? 75 : 43);
             if (hasControlType &&
                 getBoundingRect(uiaEle, out Win32Rect elemWinRect) == 0)
             {
@@ -1851,7 +2234,6 @@ namespace FluentOsdPro
                     (isSubtreeChild && hasFocus != 0 && (isEditControl || isEditableValue)) ||
                     (isSubtreeChild && isMyGoSurface && (isEditControl || isEditableValue));
 
-                // Still allow tiny floating IME proxy <textarea> (0..48px) even when controlType is Document (50030)
                 bool isFloatingProxyCandidate =
                     !isValueReadOnly &&
                     hasTextPattern &&
@@ -2111,207 +2493,6 @@ namespace FluentOsdPro
             IntPtr vtable = Marshal.ReadIntPtr(comObj);
             IntPtr fnPtr = Marshal.ReadIntPtr(vtable, slotIndex * IntPtr.Size);
             return Marshal.GetDelegateForFunctionPointer(fnPtr, typeof(T)) as T;
-        }
-
-        private static bool TryGetManagedUiaCaretRect(
-            IntPtr focusHwnd,
-            IntPtr fg,
-            List<IntPtr> childRenderWindows,
-            ref Win32Rect fgRect,
-            out int xPx,
-            out int yPx,
-            out int heightPx,
-            out string strategy)
-        {
-            xPx = 0;
-            yPx = 0;
-            heightPx = 20;
-            strategy = string.Empty;
-
-            try
-            {
-                AutomationElement focused = AutomationElement.FocusedElement;
-                if (focused != null &&
-                    TryExtractCaretFromManagedAutomationElement(focused, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
-                {
-                    return true;
-                }
-            }
-            catch
-            {
-            }
-
-            return false;
-        }
-
-        private static bool TryExtractCaretFromManagedAutomationElement(
-            AutomationElement element,
-            ref Win32Rect fgRect,
-            out int xPx,
-            out int yPx,
-            out int heightPx,
-            out string strategy)
-        {
-            xPx = 0;
-            yPx = 0;
-            heightPx = 20;
-            strategy = string.Empty;
-
-            if (element == null)
-            {
-                return false;
-            }
-
-            try
-            {
-                bool isTerminalHost = GetWindowClassNameSafe(GetForegroundWindow()).IndexOf("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase) >= 0;
-                ControlType ct = element.Current.ControlType;
-                if (ct != null && !isTerminalHost && IsNonEditableUiaControlType(ct.Id))
-                {
-                    return false;
-                }
-                bool hasEditableValuePattern = false;
-                if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object valPatObj) &&
-                    valPatObj is ValuePattern vp)
-                {
-                    if (vp.Current.IsReadOnly && !isTerminalHost)
-                    {
-                        return false;
-                    }
-                    hasEditableValuePattern = !vp.Current.IsReadOnly;
-                }
-
-                bool hasTextPattern = false;
-
-                // A. Managed TextPattern selection / insertion caret with full GetCaretPosEx expansion
-                if (element.TryGetCurrentPattern(TextPattern.Pattern, out object patternObj) &&
-                    patternObj is TextPattern textPattern)
-                {
-                    hasTextPattern = true;
-                    TextPatternRange[] selections = textPattern.GetSelection();
-                    if (selections != null && selections.Length > 0 && selections[0] != null)
-                    {
-                        TextPatternRange caretRange = selections[0];
-
-                        // Reject read-only web text / paragraphs in Chrome & Edge
-                        if (!isTerminalHost)
-                        {
-                            try
-                            {
-                                object roAttr = caretRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
-                                if (roAttr is bool isRo && isRo)
-                                {
-                                    return false;
-                                }
-                            }
-                            catch
-                            {
-                            }
-                        }
-
-                        // 1) Direct caret / selection bounding rectangle
-                        Rect[] rects = caretRange.GetBoundingRectangles();
-                        if (rects != null && rects.Length > 0 &&
-                            TryExtractCaretFromRect(rects[0], useRightEdge: false, ref fgRect, out xPx, out yPx, out heightPx))
-                        {
-                            strategy = "ManagedUia_Direct";
-                            return true;
-                        }
-
-                        // 2) ExpandToEnclosingUnit(TextUnit.Character) -> Windows Terminal & UWP / WinUI cursor cell
-                        try
-                        {
-                            TextPatternRange charRange = caretRange.Clone();
-                            charRange.ExpandToEnclosingUnit(TextUnit.Character);
-                            Rect[] charRects = charRange.GetBoundingRectangles();
-                            if (charRects != null && charRects.Length > 0 &&
-                                TryExtractCaretFromRect(charRects[0], useRightEdge: false, ref fgRect, out xPx, out yPx, out heightPx))
-                            {
-                                strategy = "ManagedUia_ExpandChar";
-                                return true;
-                            }
-                        }
-                        catch
-                        {
-                        }
-
-                        // 3) Previous character (location - 1 -> right edge)
-                        try
-                        {
-                            TextPatternRange prevRange = caretRange.Clone();
-                            if (prevRange.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -1) != 0)
-                            {
-                                Rect[] prevRects = prevRange.GetBoundingRectangles();
-                                if (prevRects != null && prevRects.Length > 0 &&
-                                    TryExtractCaretFromRect(prevRects[prevRects.Length - 1], useRightEdge: true, ref fgRect, out xPx, out yPx, out heightPx))
-                                {
-                                    strategy = "ManagedUia_PrevChar";
-                                    return true;
-                                }
-                            }
-                        }
-                        catch
-                        {
-                        }
-
-                        // 4) Next character (location + 1 -> left edge)
-                        try
-                        {
-                            TextPatternRange nextRange = caretRange.Clone();
-                            if (nextRange.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 1) != 0)
-                            {
-                                Rect[] nextRects = nextRange.GetBoundingRectangles();
-                                if (nextRects != null && nextRects.Length > 0 &&
-                                    TryExtractCaretFromRect(nextRects[0], useRightEdge: false, ref fgRect, out xPx, out yPx, out heightPx))
-                                {
-                                    strategy = "ManagedUia_NextChar";
-                                    return true;
-                                }
-                            }
-                        }
-                        catch
-                        {
-                        }
-
-                        // 5) ExpandToEnclosingUnit(TextUnit.Line) -> Right edge (end of terminal line)
-                        try
-                        {
-                            TextPatternRange lineRange = caretRange.Clone();
-                            lineRange.ExpandToEnclosingUnit(TextUnit.Line);
-                            Rect[] lineRects = lineRange.GetBoundingRectangles();
-                            if (lineRects != null && lineRects.Length > 0 &&
-                                TryExtractCaretFromRect(lineRects[lineRects.Length - 1], useRightEdge: true, ref fgRect, out xPx, out yPx, out heightPx))
-                            {
-                                strategy = "ManagedUia_ExpandLine";
-                                return true;
-                            }
-                        }
-                        catch
-                        {
-                        }
-                    }
-                }
-
-                // B. Element BoundingRectangle:
-                //    Only accept genuinely editable inputs (Edit or non-readonly ValuePattern),
-                //    plus tiny floating IME proxy <textarea> (<= 48x64px)
-                Rect elemRect = element.Current.BoundingRectangle;
-                bool isEditableInput = ct == ControlType.Edit || hasEditableValuePattern;
-                bool isFloatingProxy = hasTextPattern &&
-                                       !elemRect.IsEmpty &&
-                                       elemRect.Width >= 0 && elemRect.Width <= 48 &&
-                                       elemRect.Height >= 0 && elemRect.Height <= 64;
-                if ((isEditableInput || isFloatingProxy) &&
-                    TryExtractCaretFromElementBounds(elemRect, ref fgRect, out xPx, out yPx, out heightPx, out strategy))
-                {
-                    return true;
-                }
-            }
-            catch
-            {
-            }
-
-            return false;
         }
 
         private static bool TryExtractCaretFromElementBounds(

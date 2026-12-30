@@ -29,8 +29,6 @@
 
   <ItemGroup>
     <Reference Include="Accessibility" />
-    <Reference Include="UIAutomationClient" />
-    <Reference Include="UIAutomationTypes" />
     <EmbeddedResource Include="Assets\app.ico" LogicalName="FluentOsdPro.Assets.app.ico" Condition="Exists('Assets\app.ico')" />
     <EmbeddedResource Include="Assets\tray_light.ico" LogicalName="FluentOsdPro.Assets.tray_light.ico" Condition="Exists('Assets\tray_light.ico')" />
     <EmbeddedResource Include="Assets\tray_dark.ico" LogicalName="FluentOsdPro.Assets.tray_dark.ico" Condition="Exists('Assets\tray_dark.ico')" />
@@ -43,6 +41,7 @@
     <Exec Command="taskkill /F /IM FluentOsdPro.exe 2&gt;nul" IgnoreExitCode="true" />
     <Exec Command="taskkill /F /IM UULocalVolumeGuard.exe 2&gt;nul" IgnoreExitCode="true" />
     <Exec Command="if exist &quot;$(TargetPath)&quot; (del /F /Q &quot;$(TargetDir)FluentOsdPro.old.exe&quot; 2&gt;nul &amp; move /Y &quot;$(TargetPath)&quot; &quot;$(TargetDir)FluentOsdPro.old.exe&quot; 2&gt;nul)" IgnoreExitCode="true" />
+    <Exec Command="if exist &quot;$(TargetDir)FluentOsdImeHook.dll&quot; (del /F /Q &quot;$(TargetDir)FluentOsdImeHook.old.dll&quot; 2&gt;nul &amp; move /Y &quot;$(TargetDir)FluentOsdImeHook.dll&quot; &quot;$(TargetDir)FluentOsdImeHook.old.dll&quot; 2&gt;nul)" IgnoreExitCode="true" />
   </Target>
 
   <Target Name="GenerateIconsIfMissing" AfterTargets="Build" Condition="!Exists('$(ProjectDir)Assets\app.ico')">

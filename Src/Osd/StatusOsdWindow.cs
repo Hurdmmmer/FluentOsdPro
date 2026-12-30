@@ -60,8 +60,8 @@ namespace FluentOsdPro
         private const double CompactBadgeSizeDip = 26.0;
         private const double PassiveBadgeMaxIdleMs = 4500.0;
         private const long PassiveTypingMinVisibleMs = 0L;
-        private const long ActiveCompactTypingMinVisibleMs = 850L;
-        private const long ActiveBannerTypingMinVisibleMs = 600L;
+        private const long ActiveCompactTypingMinVisibleMs = 120L;
+        private const long ActiveBannerTypingMinVisibleMs = 350L;
         private const double EnterDurationMs = 130.0;
         private const double ExitDurationMs = 65.0;
         private const double DefaultVisibleDurationMs = 1800.0;
@@ -570,6 +570,7 @@ namespace FluentOsdPro
                         ThemeService.RefreshThemeCache();
                         TaskbarMicaSync.RefreshIfNeeded();
                         ApplyCurrentTheme(force: false);
+                        _caretBadgeWindow?.RefreshTheme();
                     }
                 }), DispatcherPriority.Background);
             }
@@ -803,9 +804,9 @@ namespace FluentOsdPro
         }
 
         /// <summary>
-        /// 在指定屏幕参考锚点旁实时预览当前所选的光标相对方位效果。
+        /// 在指定屏幕参考锚点旁实时预览当前所选的光标相对方位或中英配色效果。
         /// </summary>
-        public void ShowCaretAnchorPreview(int anchorXPx, int anchorYPx, int anchorHeightPx)
+        public void ShowCaretAnchorPreview(int anchorXPx, int anchorYPx, int anchorHeightPx, bool showEnglish = false)
         {
             EnsurePrewarmed();
             if (IsWideCurrentlyVisible)
@@ -822,11 +823,17 @@ namespace FluentOsdPro
                 anchorHeightPx > 0 ? anchorHeightPx : 22,
                 "SettingsCaretAnchorPreview");
 
+            string previewGlyph = "A";
+            if (!showEnglish)
+            {
+                ThemeService.ResolveChineseSchemeVisual(out previewGlyph, out _, out _);
+            }
+
             _caretBadgeWindow.ShowBadge(
                 isPassive: false,
                 isLock: false,
-                badgeGlyph: "中",
-                isEnabled: true,
+                badgeGlyph: previewGlyph,
+                isEnabled: !showEnglish,
                 anchor: previewAnchor,
                 reuseLockedPlacement: false,
                 durationOverrideMs: 1100.0);
@@ -957,8 +964,8 @@ namespace FluentOsdPro
             else if (snapshot.LanguageFamily == InputLanguageFamily.Chinese &&
                      snapshot.ConversionMode == InputConversionModeKind.ChineseMode)
             {
-                badgeGlyph = "中";
-                labelText = zh ? "简体拼音" : "Chinese";
+                ThemeService.ResolveChineseSchemeVisual(out badgeGlyph, out string zhLabel, out string enLabel);
+                labelText = zh ? zhLabel : enLabel;
                 isNativeActive = true;
             }
             else
@@ -1307,9 +1314,10 @@ namespace FluentOsdPro
             }
             else
             {
-                _iconBadge.Background = _activeAccentBrush;
+                bool useAccent = isEnabled || AppSettings.Current.BadgeColorMode == ImeBadgeColorMode.UnifiedAccent;
+                _iconBadge.Background = useAccent ? _activeAccentBrush : _dimmedBadgeBgBrush;
                 _iconBadge.BorderThickness = new Thickness(0);
-                _iconText.Foreground = _activeBadgeFgBrush;
+                _iconText.Foreground = useAccent ? _activeBadgeFgBrush : _activeForegroundBrush;
             }
         }
 

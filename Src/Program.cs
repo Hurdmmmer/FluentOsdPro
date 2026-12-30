@@ -79,6 +79,7 @@ namespace FluentOsdPro
         private const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
         private const uint EVENT_OBJECT_SHOW = 0x8002;
         private const uint EVENT_OBJECT_FOCUS = 0x8005;
+        private const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
         private const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
         private const uint EVENT_OBJECT_CLOAKED = 0x8017;
         private const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
@@ -269,6 +270,7 @@ namespace FluentOsdPro
         private static IntPtr _winEventHookCloak = IntPtr.Zero;
         private static IntPtr _winEventHookShow = IntPtr.Zero;
         private static IntPtr _winEventHookFocus = IntPtr.Zero;
+        private static IntPtr _winEventHookLocationChange = IntPtr.Zero;
         private static IntPtr _winEventHookNameChange = IntPtr.Zero;
         private static long _lastNativeFlyoutSuppressArmTick = -10000L;
         private static readonly object _nativeFlyoutLock = new object();
@@ -294,6 +296,7 @@ namespace FluentOsdPro
         private static DispatcherTimer _focusCaretBadgeTimer;
         private static DispatcherTimer _passiveFollowTimer;
         private static int _passiveFollowInFlight;
+        private static int _passiveFollowPollCounter;
         private static volatile bool _passiveFocusBadgeVisibleFast;
         private static int _pendingScrollDismissDispatch;
         private static bool _pendingAppSwitchSinceLastShow;
@@ -1033,11 +1036,11 @@ namespace FluentOsdPro
         }
 
         /// <summary>
-        /// 在指定屏幕参考点展示光标相对方位的实时预览徽章。
+        /// 在指定屏幕参考点展示光标相对方位或中英配色语义的实时预览徽章。
         /// </summary>
-        public static void ShowCaretAnchorPreview(int anchorXPx, int anchorYPx, int anchorHeightPx)
+        public static void ShowCaretAnchorPreview(int anchorXPx, int anchorYPx, int anchorHeightPx, bool showEnglish = false)
         {
-            _statusOsdWindow?.ShowCaretAnchorPreview(anchorXPx, anchorYPx, anchorHeightPx);
+            _statusOsdWindow?.ShowCaretAnchorPreview(anchorXPx, anchorYPx, anchorHeightPx, showEnglish);
         }
 
         public static void ShowVolumePreview()
@@ -1469,6 +1472,21 @@ namespace FluentOsdPro
                 return;
             }
 
+            // 当目标窗口正通过 EVENT_OBJECT_LOCATIONCHANGE(OBJID_CARET) 实时推流光标坐标时，
+            // 仅每 4 拍 (~360ms) 执行一次离开输入框检查，将后台轮询负载降低 75%。
+            if (OsdPlacementService.HasRecentWinEventCaretForWindow(fg, 1200L))
+            {
+                _passiveFollowPollCounter++;
+                if ((_passiveFollowPollCounter % 4) != 0)
+                {
+                    return;
+                }
+            }
+            else
+            {
+                _passiveFollowPollCounter = 0;
+            }
+
             if (Interlocked.CompareExchange(ref _passiveFollowInFlight, 1, 0) != 0)
             {
                 return;
@@ -1653,8 +1671,10 @@ namespace FluentOsdPro
                                                    (dx >= 48 || dy >= 48);
 
                         if (!isNewWindow && isNewTabOrFile && !isReEnteringInput && !isDifferentInputBox &&
-                            (now - _lastTypingKeystrokeTick) < 3000)
+                            ((now - _lastTypingKeystrokeTick) < 3000 ||
+                             (dx < 16 && dy < 16 && (now - _lastFocusBadgeShownTick) < 8000)))
                         {
+                            // 同一窗口且光标几乎未动时的标题动态刷新（如聊天未读、IDE 状态栏、流式输出）不重复弹出徽章
                             _lastFocusBadgeTitle = liveTitle;
                             return;
                         }
@@ -2100,6 +2120,15 @@ namespace FluentOsdPro
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+            _winEventHookLocationChange = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                IntPtr.Zero,
+                _winEventProc,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
             _winEventHookNameChange = SetWinEventHook(
                 EVENT_OBJECT_NAMECHANGE,
                 EVENT_OBJECT_NAMECHANGE,
@@ -2439,6 +2468,14 @@ namespace FluentOsdPro
                 return;
             }
 
+            if (eventType == EVENT_OBJECT_LOCATIONCHANGE)
+            {
+                // 极速单分支过滤：仅消费系统文本光标位置变化事件，零轮询实时刷新热缓存与徽章位置
+                if (idObject != OBJID_CARET || hwnd == IntPtr.Zero) return;
+                HandleWinEventCaretLocationChanged(hwnd, dwEventThread);
+                return;
+            }
+
             if (eventType == EVENT_OBJECT_NAMECHANGE)
             {
                 // Ultra-cheap filter: only react when the active top-level foreground window's title changes
@@ -2532,6 +2569,44 @@ namespace FluentOsdPro
             _imeMonitor?.NotifyForegroundChanged(effectiveHwnd);
             EvaluateForegroundState(effectiveHwnd, "WinEvent_ForegroundChanged");
             ScheduleFocusCaretBadgeProbe("WinEvent_ForegroundChanged");
+        }
+
+        /// <summary>
+        /// 处理系统主动推送的 OBJID_CARET 位置变化事件：实时刷新光标热缓存，并在被动徽章可见时零延迟平滑跟手。
+        /// </summary>
+        private static void HandleWinEventCaretLocationChanged(IntPtr caretHwnd, uint eventThread)
+        {
+            if (AppSettings.Current.StatusOsdPosition != OsdPosition.FollowCursor || IsInTransientFocusSession)
+            {
+                return;
+            }
+
+            if (!OsdPlacementService.TryCaptureLiveCaretFromWinEvent(caretHwnd, eventThread, out ExactCaretAnchor liveAnchor))
+            {
+                return;
+            }
+
+            if (_statusOsdWindow == null ||
+                !_statusOsdWindow.IsCurrentlyVisible ||
+                IsKeyPhysicallyDown(VK_LBUTTON))
+            {
+                return;
+            }
+
+            if (liveAnchor.Hwnd != _lastFocusBadgeFg || (MonotonicTickMs() - _lastTypingKeystrokeTick) < 220)
+            {
+                return;
+            }
+
+            int dx = Math.Abs(liveAnchor.XPx - _lastFocusBadgeCaretX);
+            int dy = Math.Abs(liveAnchor.YPx - _lastFocusBadgeCaretY);
+            if (dx >= 4 || dy >= 4)
+            {
+                _lastFocusBadgeCaretX = liveAnchor.XPx;
+                _lastFocusBadgeCaretY = liveAnchor.YPx;
+                _lastFocusBadgeStrategy = liveAnchor.Strategy;
+                _statusOsdWindow.RepositionPassiveCaretBadge(liveAnchor);
+            }
         }
 
         private static bool ShouldKeyboardHookBeActive()
@@ -2700,6 +2775,12 @@ namespace FluentOsdPro
                    vkCode == 0x12 || // VK_MENU (Alt)
                    vkCode == 0xA4 || // VK_LMENU
                    vkCode == 0xA5 || // VK_RMENU
+                   vkCode == 0x23 || // VK_END
+                   vkCode == 0x24 || // VK_HOME
+                   vkCode == 0x25 || // VK_LEFT
+                   vkCode == 0x26 || // VK_UP
+                   vkCode == 0x27 || // VK_RIGHT
+                   vkCode == 0x28 || // VK_DOWN
                    vkCode == VK_VOLUME_MUTE ||
                    vkCode == VK_VOLUME_DOWN ||
                    vkCode == VK_VOLUME_UP;
@@ -3288,6 +3369,7 @@ namespace FluentOsdPro
 
             _imeMonitor?.Dispose();
             _imeMonitor = null;
+            OsdPlacementService.Shutdown();
             ImeHookCaretBridge.Shutdown();
             AudioVolumeController.Shutdown();
 
@@ -3331,6 +3413,12 @@ namespace FluentOsdPro
             {
                 UnhookWinEvent(_winEventHookFocus);
                 _winEventHookFocus = IntPtr.Zero;
+            }
+
+            if (_winEventHookLocationChange != IntPtr.Zero)
+            {
+                UnhookWinEvent(_winEventHookLocationChange);
+                _winEventHookLocationChange = IntPtr.Zero;
             }
 
             if (_winEventHookNameChange != IntPtr.Zero)

@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <imm.h>
+#include <msctf.h>
 #include <stdint.h>
 
 static const wchar_t* kSharedMapName = L"Local\\FluentOsdPro_ImeCaret_v1";
@@ -19,11 +20,11 @@ struct ImeHookSharedState
     LONG RelY;
     LONG WinWidth;
     LONG WinHeight;
-    LONG SourceKind;         // 1 = ImmCompositionWindow, 2 = ImmCandidateWindow, 3 = LocalCaret
+    LONG SourceKind;         // 1 = ImmCompositionWindow, 2 = ImmCandidateWindow, 3 = LocalCaret, 4 = TsfGetTextExt
     LONG LastCompStyle;
     LONG LastMsg;
     LONG LastWParam;
-    LONG ImeActive;          // 1 = active explicit IME position, 0 = invalidated/unbound
+    LONG ImeActive;          // 1 = active explicit IME/TSF position, 0 = invalidated/unbound
     ULONG64 LastSampleTickMs;
     ULONG64 LastImeSampleTickMs;
     volatile LONG TotalEvents;
@@ -44,6 +45,107 @@ static HANDLE g_hMap = NULL;
 static ImeHookSharedState* g_shared = NULL;
 static ULONGLONG g_lastImeSampleTick = 0;
 static ULONGLONG g_lastStateCheckTick = 0;
+static ULONGLONG g_lastTsfSampleTick = 0;
+
+typedef HRESULT (WINAPI *PFN_TF_GetThreadMgr)(ITfThreadMgr **pptim);
+
+/// <summary>
+/// 严格同步只读的 TSF 编辑会话，仅用于在 WH_GETMESSAGE 泵边界安全读取 ITfContextView::GetTextExt 光标矩形。
+/// </summary>
+class CSyncTsfCaretEditSession final : public ITfEditSession
+{
+public:
+    explicit CSyncTsfCaretEditSession(ITfContext* pContext)
+        : m_refCount(1), m_pContext(pContext), m_success(false)
+    {
+        if (m_pContext != NULL)
+        {
+            m_pContext->AddRef();
+        }
+        m_rc = { 0, 0, 0, 0 };
+    }
+
+    ~CSyncTsfCaretEditSession()
+    {
+        if (m_pContext != NULL)
+        {
+            m_pContext->Release();
+            m_pContext = NULL;
+        }
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override
+    {
+        if (ppvObj == NULL) return E_INVALIDARG;
+        *ppvObj = NULL;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession))
+        {
+            *ppvObj = static_cast<ITfEditSession*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override
+    {
+        return static_cast<ULONG>(InterlockedIncrement(&m_refCount));
+    }
+
+    STDMETHODIMP_(ULONG) Release() override
+    {
+        ULONG c = static_cast<ULONG>(InterlockedDecrement(&m_refCount));
+        if (c == 0)
+        {
+            delete this;
+        }
+        return c;
+    }
+
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override
+    {
+        if (m_pContext == NULL) return E_FAIL;
+
+        ITfContextView* pView = NULL;
+        HRESULT hr = m_pContext->GetActiveView(&pView);
+        if (FAILED(hr) || pView == NULL)
+        {
+            return E_FAIL;
+        }
+
+        TF_SELECTION sel = {};
+        ULONG fetched = 0;
+        hr = m_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched);
+        if (SUCCEEDED(hr) && fetched > 0 && sel.range != NULL)
+        {
+            RECT rc = { 0, 0, 0, 0 };
+            BOOL fClipped = FALSE;
+            HRESULT hrExt = pView->GetTextExt(ec, sel.range, &rc, &fClipped);
+            sel.range->Release();
+            if (SUCCEEDED(hrExt) && (rc.left != 0 || rc.top != 0 || rc.right != 0 || rc.bottom != 0))
+            {
+                m_rc = rc;
+                m_success = true;
+            }
+        }
+
+        pView->Release();
+        return S_OK;
+    }
+
+    bool GetResultRect(RECT* outRect) const
+    {
+        if (!m_success || outRect == NULL) return false;
+        *outRect = m_rc;
+        return true;
+    }
+
+private:
+    volatile LONG m_refCount;
+    ITfContext* m_pContext;
+    RECT m_rc;
+    bool m_success;
+};
 
 static ImeHookSharedState* EnsureSharedState()
 {
@@ -100,6 +202,7 @@ static bool IsImeContextVerifyMessage(UINT msg)
 {
     return msg == WM_IME_SETCONTEXT ||
            msg == WM_LBUTTONUP ||
+           msg == WM_KEYUP ||
            msg == WM_SETFOCUS;
 }
 
@@ -192,7 +295,156 @@ static void InvalidateSharedCaret(ImeHookSharedState* shared, HWND rootHwnd, UIN
     InterlockedExchange(&shared->Seq, (seq | 1) + 1);
 }
 
-static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+static bool TrySampleTsfCaretNoSeh(const RECT& rootRect, POINT* outPt, LONG* outHeight, bool* outHasTsfFocus)
+{
+    *outHasTsfFocus = false;
+
+    // 仅在目标进程自身已加载 msctf.dll 时探测，绝不强行给非 TSF 应用加载框架
+    HMODULE hMsctf = GetModuleHandleW(L"msctf.dll");
+    if (hMsctf == NULL)
+    {
+        return false;
+    }
+
+    PFN_TF_GetThreadMgr pfnGetThreadMgr = reinterpret_cast<PFN_TF_GetThreadMgr>(
+        GetProcAddress(hMsctf, "TF_GetThreadMgr"));
+    if (pfnGetThreadMgr == NULL)
+    {
+        return false;
+    }
+
+    ITfThreadMgr* pThreadMgr = NULL;
+    if (FAILED(pfnGetThreadMgr(&pThreadMgr)) || pThreadMgr == NULL)
+    {
+        return false;
+    }
+
+    ITfDocumentMgr* pDocMgr = NULL;
+    if (FAILED(pThreadMgr->GetFocus(&pDocMgr)) || pDocMgr == NULL)
+    {
+        pThreadMgr->Release();
+        return false;
+    }
+
+    ITfContext* pContext = NULL;
+    if (FAILED(pDocMgr->GetTop(&pContext)) || pContext == NULL)
+    {
+        pDocMgr->Release();
+        pThreadMgr->Release();
+        return false;
+    }
+
+    *outHasTsfFocus = true;
+
+    TfClientId clientId = TF_CLIENTID_NULL;
+    bool activated = false;
+    ITfThreadMgrEx* pThreadMgrEx = NULL;
+    if (SUCCEEDED(pThreadMgr->QueryInterface(IID_ITfThreadMgrEx, reinterpret_cast<void**>(&pThreadMgrEx))) && pThreadMgrEx != NULL)
+    {
+        if (SUCCEEDED(pThreadMgrEx->ActivateEx(&clientId, TF_TMAE_NOACTIVATEKEYBOARDLAYOUT)) && clientId != TF_CLIENTID_NULL)
+        {
+            activated = true;
+        }
+        pThreadMgrEx->Release();
+    }
+    else if (SUCCEEDED(pThreadMgr->Activate(&clientId)) && clientId != TF_CLIENTID_NULL)
+    {
+        activated = true;
+    }
+
+    bool gotCaret = false;
+    if (activated)
+    {
+        CSyncTsfCaretEditSession* pSession = new CSyncTsfCaretEditSession(pContext);
+        if (pSession != NULL)
+        {
+            HRESULT hrSession = E_FAIL;
+            // 仅使用严格同步只读锁 (TF_ES_SYNC | TF_ES_READ)：若被占锁直接返回 TF_E_SYNCHRONOUS，绝不挂起异步回调造成卸载崩溃
+            HRESULT hrReq = pContext->RequestEditSession(clientId, pSession, TF_ES_SYNC | TF_ES_READ, &hrSession);
+            RECT rc = { 0, 0, 0, 0 };
+            if (SUCCEEDED(hrReq) && SUCCEEDED(hrSession) && pSession->GetResultRect(&rc))
+            {
+                if (IsPointReasonableInWindow(rc.left, rc.top, rootRect))
+                {
+                    outPt->x = rc.left;
+                    outPt->y = rc.top;
+                    LONG h = rc.bottom - rc.top;
+                    *outHeight = (h >= 10 && h <= 96) ? h : 22;
+                    gotCaret = true;
+                }
+            }
+            pSession->Release();
+        }
+
+        // 成对释放激活引用计数，确保不改变宿主线程原有 TSF 状态
+        pThreadMgr->Deactivate();
+    }
+
+    pContext->Release();
+    pDocMgr->Release();
+    pThreadMgr->Release();
+    return gotCaret;
+}
+
+static bool TrySampleTsfCaretSafe(const RECT& rootRect, POINT* outPt, LONG* outHeight, bool* outHasTsfFocus)
+{
+    __try
+    {
+        return TrySampleTsfCaretNoSeh(rootRect, outPt, outHeight, outHasTsfFocus);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *outHasTsfFocus = false;
+        return false;
+    }
+}
+
+static void WriteSharedCaretSample(
+    ImeHookSharedState* shared,
+    HWND rootHwnd,
+    HWND targetHwnd,
+    const RECT& rootRect,
+    POINT screenPt,
+    LONG caretH,
+    LONG sourceKind,
+    UINT msg,
+    WPARAM wParam,
+    LONG compStyle,
+    ULONGLONG now)
+{
+    int winW = rootRect.right - rootRect.left;
+    int winH = rootRect.bottom - rootRect.top;
+
+    shared->LastMsg = static_cast<LONG>(msg);
+    shared->LastWParam = static_cast<LONG>(wParam);
+    if (compStyle != 0)
+    {
+        shared->LastCompStyle = compStyle;
+    }
+
+    LONG seq = shared->Seq;
+    InterlockedExchange(&shared->Seq, (seq | 1));
+
+    shared->Version = 2;
+    shared->TargetHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(rootHwnd));
+    shared->SourceHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(targetHwnd));
+    shared->ScreenX = screenPt.x;
+    shared->ScreenY = screenPt.y;
+    shared->CaretHeight = caretH;
+    shared->RelX = screenPt.x - rootRect.left;
+    shared->RelY = screenPt.y - rootRect.top;
+    shared->WinWidth = winW;
+    shared->WinHeight = winH;
+    shared->SourceKind = sourceKind;
+    shared->ImeActive = 1;
+    shared->LastSampleTickMs = now;
+    shared->LastImeSampleTickMs = now;
+
+    InterlockedIncrement(&shared->SampleHits);
+    InterlockedExchange(&shared->Seq, (seq | 1) + 1);
+}
+
+static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lParam, bool fromGetMessage)
 {
     (void)lParam;
     if (msgHwnd == NULL || !IsWindow(msgHwnd))
@@ -245,9 +497,6 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
         return;
     }
 
-    int winW = rootRect.right - rootRect.left;
-    int winH = rootRect.bottom - rootRect.top;
-
     HIMC hImc = ImmGetContext(targetHwnd);
     HWND imcOwner = targetHwnd;
     if (hImc == NULL && rootHwnd != targetHwnd)
@@ -258,16 +507,46 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     if (hImc == NULL)
     {
-        // App explicitly unbound/disabled IME on the focused widget -> invalidate stale caret immediately!
+        // 纯 TSF 现代自绘应用（如 Zed）不绑定旧版 IMM32 HIMC，在 WH_GETMESSAGE 安全边界尝试只读 TSF GetTextExt 采样
+        if (fromGetMessage && (now - g_lastTsfSampleTick) >= 24)
+        {
+            g_lastTsfSampleTick = now;
+            POINT tsfPt = { 0, 0 };
+            LONG tsfH = 22;
+            bool hasTsfFocus = false;
+            if (TrySampleTsfCaretSafe(rootRect, &tsfPt, &tsfH, &hasTsfFocus))
+            {
+                InterlockedIncrement(&shared->ExplicitPosUpdates);
+                WriteSharedCaretSample(shared, rootHwnd, targetHwnd, rootRect, tsfPt, tsfH, 4, msg, wParam, 0, now);
+                return;
+            }
+            if (hasTsfFocus)
+            {
+                return;
+            }
+        }
+
+        // 既无 IMM32 上下文也无 TSF 焦点上下文 -> 判定离开可编辑控件，立即使陈旧缓存失效
         InvalidateSharedCaret(shared, rootHwnd, msg, wParam);
         return;
     }
 
-    // For non-push verification messages (WM_LBUTTONUP / WM_SETFOCUS / WM_IME_SETCONTEXT),
-    // we ONLY verified that HIMC wasn't unbound. Never poll stale COMPOSITIONFORM on mouse clicks!
     if (!isPosPush)
     {
         ImmReleaseContext(imcOwner, hImc);
+        // 对同时保留 HIMC 但走 TSF 排版的应用，在 WH_GETMESSAGE 点击/聚焦/按键后安全刷新 TSF GetTextExt 光标
+        if (fromGetMessage && (now - g_lastTsfSampleTick) >= 28 && shared->ExplicitPosUpdates == 0)
+        {
+            g_lastTsfSampleTick = now;
+            POINT tsfPt = { 0, 0 };
+            LONG tsfH = 22;
+            bool hasTsfFocus = false;
+            if (TrySampleTsfCaretSafe(rootRect, &tsfPt, &tsfH, &hasTsfFocus))
+            {
+                InterlockedIncrement(&shared->ExplicitPosUpdates);
+                WriteSharedCaretSample(shared, rootHwnd, targetHwnd, rootRect, tsfPt, tsfH, 4, msg, wParam, 0, now);
+            }
+        }
         return;
     }
 
@@ -329,39 +608,32 @@ static void HandleHookMessage(HWND msgHwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     ImmReleaseContext(imcOwner, hImc);
 
-    shared->LastMsg = static_cast<LONG>(msg);
-    shared->LastWParam = static_cast<LONG>(wParam);
-    if (compStyle != 0)
+    if (sourceKind == 0 && fromGetMessage && (now - g_lastTsfSampleTick) >= 24)
     {
-        shared->LastCompStyle = compStyle;
+        g_lastTsfSampleTick = now;
+        POINT tsfPt = { 0, 0 };
+        LONG tsfH = 22;
+        bool hasTsfFocus = false;
+        if (TrySampleTsfCaretSafe(rootRect, &tsfPt, &tsfH, &hasTsfFocus))
+        {
+            screenPt = tsfPt;
+            caretH = tsfH;
+            sourceKind = 4;
+        }
     }
 
     if (sourceKind == 0)
     {
+        shared->LastMsg = static_cast<LONG>(msg);
+        shared->LastWParam = static_cast<LONG>(wParam);
+        if (compStyle != 0)
+        {
+            shared->LastCompStyle = compStyle;
+        }
         return;
     }
 
-    // Seqlock write protocol (odd = writing, even = stable)
-    LONG seq = shared->Seq;
-    InterlockedExchange(&shared->Seq, (seq | 1));
-
-    shared->Version = 2;
-    shared->TargetHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(rootHwnd));
-    shared->SourceHwnd = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(targetHwnd));
-    shared->ScreenX = screenPt.x;
-    shared->ScreenY = screenPt.y;
-    shared->CaretHeight = caretH;
-    shared->RelX = screenPt.x - rootRect.left;
-    shared->RelY = screenPt.y - rootRect.top;
-    shared->WinWidth = winW;
-    shared->WinHeight = winH;
-    shared->SourceKind = sourceKind;
-    shared->ImeActive = 1;
-    shared->LastSampleTickMs = now;
-    shared->LastImeSampleTickMs = now;
-
-    InterlockedIncrement(&shared->SampleHits);
-    InterlockedExchange(&shared->Seq, (seq | 1) + 1);
+    WriteSharedCaretSample(shared, rootHwnd, targetHwnd, rootRect, screenPt, caretH, sourceKind, msg, wParam, compStyle, now);
 }
 
 static LRESULT CALLBACK CallWndHookProc(int nCode, WPARAM wParam, LPARAM lParam)
@@ -371,7 +643,7 @@ static LRESULT CALLBACK CallWndHookProc(int nCode, WPARAM wParam, LPARAM lParam)
         const CWPSTRUCT* cwp = reinterpret_cast<const CWPSTRUCT*>(lParam);
         if (cwp != NULL && IsRelevantMessage(cwp->message, cwp->wParam))
         {
-            HandleHookMessage(cwp->hwnd, cwp->message, cwp->wParam, cwp->lParam);
+            HandleHookMessage(cwp->hwnd, cwp->message, cwp->wParam, cwp->lParam, false);
         }
     }
     return CallNextHookEx(NULL, nCode, wParam, lParam);
@@ -384,7 +656,7 @@ static LRESULT CALLBACK GetMsgHookProc(int nCode, WPARAM wParam, LPARAM lParam)
         const MSG* m = reinterpret_cast<const MSG*>(lParam);
         if (m != NULL && IsRelevantMessage(m->message, m->wParam))
         {
-            HandleHookMessage(m->hwnd, m->message, m->wParam, m->lParam);
+            HandleHookMessage(m->hwnd, m->message, m->wParam, m->lParam, true);
         }
     }
     return CallNextHookEx(NULL, nCode, wParam, lParam);

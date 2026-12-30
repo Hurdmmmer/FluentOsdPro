@@ -63,6 +63,45 @@ namespace FluentOsdPro
         None = 3              // 关闭 (disabled)
     }
 
+    /// <summary>
+    /// 浮窗与光标徽章的强调色来源。
+    /// </summary>
+    internal enum OsdAccentSource
+    {
+        /// <summary>跟随 Windows 系统原生强调色（默认）。</summary>
+        SystemAccent = 0,
+        /// <summary>经典 macOS 苹果蓝（亮色 #007AFF / 暗色 #0A84FF）。</summary>
+        AppleBlue = 1,
+        /// <summary>跟随桌面壁纸云母派生色。</summary>
+        WallpaperMica = 2
+    }
+
+    /// <summary>
+    /// 输入法小方块的色彩语义模式。
+    /// </summary>
+    internal enum ImeBadgeColorMode
+    {
+        /// <summary>中英双色区分：中文/日文/大写开启用强调色实心白字，英文与大写关闭用中性磨砂底（推荐）。</summary>
+        DualSemantic = 0,
+        /// <summary>原生 macOS 统一强调色：中英文均采用强调色实心白字。</summary>
+        UnifiedAccent = 1
+    }
+
+    /// <summary>
+    /// 中文输入法徽章显示的单字字形策略。
+    /// </summary>
+    internal enum ChineseBadgeGlyphMode
+    {
+        /// <summary>自动识别当前系统中文输入方案（拼 / 五 / 搜 / 微 / 狼 / 仓 / 注，未知回退为 中）。</summary>
+        AutoScheme = 0,
+        /// <summary>始终显示「拼」。</summary>
+        Pinyin = 1,
+        /// <summary>始终显示「五」。</summary>
+        Wubi = 2,
+        /// <summary>始终显示「中」。</summary>
+        Zhong = 3
+    }
+
     internal enum TouchpadReleaseMode
     {
         SmartZeroStick = 0, // 普通拖窗 0ms 即抬即放；仅触控板边缘或 I-Beam 文本选区支持短时换气且单指一动立刻释放
@@ -111,6 +150,21 @@ namespace FluentOsdPro
         /// 跟随输入光标时，状态指示器相对于光标的锚点方位。
         /// </summary>
         public CaretRelativePosition CaretRelativePos { get; set; } = CaretRelativePosition.TopRight;
+
+        /// <summary>
+        /// 浮窗与光标徽章使用的强调色来源。
+        /// </summary>
+        public OsdAccentSource AccentSource { get; set; } = OsdAccentSource.SystemAccent;
+
+        /// <summary>
+        /// 输入法小方块的色彩语义模式（中英双色区分或统一强调色）。
+        /// </summary>
+        public ImeBadgeColorMode BadgeColorMode { get; set; } = ImeBadgeColorMode.DualSemantic;
+
+        /// <summary>
+        /// 中文输入法在光标小方块与胶囊徽标上显示的单字字形模式。
+        /// </summary>
+        public ChineseBadgeGlyphMode ChineseBadgeGlyph { get; set; } = ChineseBadgeGlyphMode.AutoScheme;
 
         public static AppSettings Current
         {
@@ -218,6 +272,42 @@ namespace FluentOsdPro
                     settings.CaretRelativePos = (CaretRelativePosition)caretRelInt;
                 }
 
+                string accentSrcStr = ReadString(json, "OsdAccentSource", "SystemAccent");
+                if (Enum.TryParse(accentSrcStr, true, out OsdAccentSource parsedAccentSrc) &&
+                    Enum.IsDefined(typeof(OsdAccentSource), parsedAccentSrc))
+                {
+                    settings.AccentSource = parsedAccentSrc;
+                }
+                else if (int.TryParse(accentSrcStr, out int accentSrcInt) &&
+                         Enum.IsDefined(typeof(OsdAccentSource), accentSrcInt))
+                {
+                    settings.AccentSource = (OsdAccentSource)accentSrcInt;
+                }
+
+                string badgeColorStr = ReadString(json, "ImeBadgeColorMode", "DualSemantic");
+                if (Enum.TryParse(badgeColorStr, true, out ImeBadgeColorMode parsedBadgeColor) &&
+                    Enum.IsDefined(typeof(ImeBadgeColorMode), parsedBadgeColor))
+                {
+                    settings.BadgeColorMode = parsedBadgeColor;
+                }
+                else if (int.TryParse(badgeColorStr, out int badgeColorInt) &&
+                         Enum.IsDefined(typeof(ImeBadgeColorMode), badgeColorInt))
+                {
+                    settings.BadgeColorMode = (ImeBadgeColorMode)badgeColorInt;
+                }
+
+                string zhGlyphStr = ReadString(json, "ChineseBadgeGlyphMode", "AutoScheme");
+                if (Enum.TryParse(zhGlyphStr, true, out ChineseBadgeGlyphMode parsedZhGlyph) &&
+                    Enum.IsDefined(typeof(ChineseBadgeGlyphMode), parsedZhGlyph))
+                {
+                    settings.ChineseBadgeGlyph = parsedZhGlyph;
+                }
+                else if (int.TryParse(zhGlyphStr, out int zhGlyphInt) &&
+                         Enum.IsDefined(typeof(ChineseBadgeGlyphMode), zhGlyphInt))
+                {
+                    settings.ChineseBadgeGlyph = (ChineseBadgeGlyphMode)zhGlyphInt;
+                }
+
                 string langStr = ReadString(json, "Language", "Auto");
                 if (Enum.TryParse(langStr, true, out AppLanguage parsedLang) && Enum.IsDefined(typeof(AppLanguage), parsedLang))
                 {
@@ -295,6 +385,9 @@ namespace FluentOsdPro
                     sb.AppendLine("  \"StatusOsdAnimationStyle\": \"" + StatusOsdAnimationStyle.ToString() + "\",");
                     sb.AppendLine("  \"StatusOsdPosition\": \"" + StatusOsdPosition.ToString() + "\",");
                     sb.AppendLine("  \"CaretRelativePosition\": \"" + CaretRelativePos.ToString() + "\",");
+                    sb.AppendLine("  \"OsdAccentSource\": \"" + AccentSource.ToString() + "\",");
+                    sb.AppendLine("  \"ImeBadgeColorMode\": \"" + BadgeColorMode.ToString() + "\",");
+                    sb.AppendLine("  \"ChineseBadgeGlyphMode\": \"" + ChineseBadgeGlyph.ToString() + "\",");
                     sb.AppendLine("  \"BoundaryFeedbackStyle\": \"" + BoundaryFeedbackStyle.ToString() + "\",");
                     sb.AppendLine("  \"ThreeFingerDragEnabled\": " + (ThreeFingerDragEnabled ? "true" : "false") + ",");
                     sb.AppendLine("  \"ThreeFingerDragSensitivity\": " + ThreeFingerDragSensitivity.ToString() + ",");

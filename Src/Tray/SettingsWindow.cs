@@ -103,6 +103,9 @@ namespace FluentOsdPro
         private ComboBox _positionCombo;
         private ComboBox _caretRelativeCombo;
         private Border _caretRelativeCard;
+        private ComboBox _accentSourceCombo;
+        private ComboBox _badgeColorModeCombo;
+        private ComboBox _chineseGlyphCombo;
 
         /// <summary>
         /// 根据当前浮窗位置模式同步光标相对方位卡片的可用态，保持常驻展示不隐藏。
@@ -531,6 +534,9 @@ namespace FluentOsdPro
                 SelectComboByTag(_animStyleCombo, s.StatusOsdAnimationStyle);
                 SelectComboByTag(_positionCombo, s.StatusOsdPosition);
                 SelectComboByTag(_caretRelativeCombo, s.CaretRelativePos);
+                SelectComboByTag(_accentSourceCombo, s.AccentSource);
+                SelectComboByTag(_badgeColorModeCombo, s.BadgeColorMode);
+                SelectComboByTag(_chineseGlyphCombo, s.ChineseBadgeGlyph);
                 UpdateCaretRelativeCardState(s.StatusOsdPosition);
 
                 if (_touchpadToggle != null) _touchpadToggle.IsChecked = Program.IsThreeFingerDragEnabled;
@@ -1265,6 +1271,68 @@ namespace FluentOsdPro
             UpdateCaretRelativeCardState(AppSettings.Current.StatusOsdPosition);
             content.Children.Add(_caretRelativeCard);
 
+            _accentSourceCombo = CreateThemedComboBox(isDark, accentColor, 212);
+            _accentSourceCombo.Items.Add(CreateThemedComboBoxItem(zh ? "系统原生强调色 (推荐)" : "Windows System Accent", OsdAccentSource.SystemAccent, isDark, accentColor));
+            _accentSourceCombo.Items.Add(CreateThemedComboBoxItem(zh ? "经典苹果蓝 (macOS)" : "Apple Blue (macOS)", OsdAccentSource.AppleBlue, isDark, accentColor));
+            _accentSourceCombo.Items.Add(CreateThemedComboBoxItem(zh ? "桌面壁纸云母派生色" : "Wallpaper Mica Accent", OsdAccentSource.WallpaperMica, isDark, accentColor));
+            _accentSourceCombo.SelectionChanged += (s, e) =>
+            {
+                if (_suppressEvents) return;
+                if (_accentSourceCombo.SelectedItem is ComboBoxItem item && item.Tag is OsdAccentSource src)
+                {
+                    AppSettings.Current.AccentSource = src;
+                    AppSettings.Current.Save();
+                    ThemeService.RefreshThemeCache();
+                    PreviewBadgeAtElement(_accentSourceCombo);
+                }
+            };
+            content.Children.Add(CreateControlSettingCard(
+                "\uE790", iconFont,
+                zh ? "输入法徽章强调色来源" : "Badge Accent Color Source",
+                zh ? "仿 macOS 单层实心强调色气泡，默认跟随 Windows 系统强调色，告别发闷壁纸色" : "Single-layer macOS-style accent pill following Windows system accent by default",
+                _accentSourceCombo, cardBrush, cardHoverBrush, cardStrokeBrush));
+
+            _badgeColorModeCombo = CreateThemedComboBox(isDark, accentColor, 212);
+            _badgeColorModeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "中英双色区分 (推荐)" : "Dual-Color Semantic", ImeBadgeColorMode.DualSemantic, isDark, accentColor));
+            _badgeColorModeCombo.Items.Add(CreateThemedComboBoxItem(zh ? "中英统一强调色 (macOS)" : "Unified Accent (macOS)", ImeBadgeColorMode.UnifiedAccent, isDark, accentColor));
+            _badgeColorModeCombo.SelectionChanged += (s, e) =>
+            {
+                if (_suppressEvents) return;
+                if (_badgeColorModeCombo.SelectedItem is ComboBoxItem item && item.Tag is ImeBadgeColorMode mode)
+                {
+                    AppSettings.Current.BadgeColorMode = mode;
+                    AppSettings.Current.Save();
+                    PreviewBadgeAtElement(_badgeColorModeCombo, showEnglish: true);
+                }
+            };
+            content.Children.Add(CreateControlSettingCard(
+                "\uE771", iconFont,
+                zh ? "中英文小方块配色语义" : "Chinese / English Color Semantics",
+                zh ? "双色模式下中文用强调色实心白字、英文 A 用干净中性磨砂底，余光即可一眼分辨" : "Use vivid accent for Chinese/Japanese and clean neutral frosted pill for English 'A'",
+                _badgeColorModeCombo, cardBrush, cardHoverBrush, cardStrokeBrush));
+
+            _chineseGlyphCombo = CreateThemedComboBox(isDark, accentColor, 212);
+            _chineseGlyphCombo.Items.Add(CreateThemedComboBoxItem(zh ? "自动识别方案 (拼/五/搜/微)" : "Auto Scheme (拼/五/搜/微)", ChineseBadgeGlyphMode.AutoScheme, isDark, accentColor));
+            _chineseGlyphCombo.Items.Add(CreateThemedComboBoxItem(zh ? "固定显示「拼」" : "Always 「拼」 (Pinyin)", ChineseBadgeGlyphMode.Pinyin, isDark, accentColor));
+            _chineseGlyphCombo.Items.Add(CreateThemedComboBoxItem(zh ? "固定显示「五」" : "Always 「五」 (Wubi)", ChineseBadgeGlyphMode.Wubi, isDark, accentColor));
+            _chineseGlyphCombo.Items.Add(CreateThemedComboBoxItem(zh ? "固定显示「中」" : "Always 「中」 (Chinese)", ChineseBadgeGlyphMode.Zhong, isDark, accentColor));
+            _chineseGlyphCombo.SelectionChanged += (s, e) =>
+            {
+                if (_suppressEvents) return;
+                if (_chineseGlyphCombo.SelectedItem is ComboBoxItem item && item.Tag is ChineseBadgeGlyphMode glyphMode)
+                {
+                    AppSettings.Current.ChineseBadgeGlyph = glyphMode;
+                    AppSettings.Current.Save();
+                    ThemeService.InvalidateChineseSchemeCache();
+                    PreviewBadgeAtElement(_chineseGlyphCombo);
+                }
+            };
+            content.Children.Add(CreateControlSettingCard(
+                "\uE8D2", iconFont,
+                zh ? "中文状态徽章显示字形" : "Chinese Badge Character",
+                zh ? "自动读取系统中文输入方案显示「拼」「五」「搜」「微」等单字，或手动固定喜欢的样式" : "Automatically shows scheme glyph (拼/五/搜/微) or a custom fixed character",
+                _chineseGlyphCombo, cardBrush, cardHoverBrush, cardStrokeBrush));
+
             _animStyleCombo = CreateThemedComboBox(isDark, accentColor, 196);
             _animStyleCombo.Items.Add(CreateThemedComboBoxItem(zh ? "灵动回弹 (默认)" : "Spring Pop", OsdAnimationStyle.SpringPop, isDark, accentColor));
             _animStyleCombo.Items.Add(CreateThemedComboBoxItem(zh ? "丝滑柔光 (Fluent 2)" : "Smooth Fade", OsdAnimationStyle.SmoothFade, isDark, accentColor));
@@ -1764,6 +1832,29 @@ namespace FluentOsdPro
 
             page.Children.Add(CreatePageScrollViewer(content));
             return page;
+        }
+
+        private void PreviewBadgeAtElement(FrameworkElement element, bool showEnglish = false)
+        {
+            try
+            {
+                if (element != null && AppSettings.Current.StatusOsdPosition == OsdPosition.FollowCursor)
+                {
+                    DpiScale dpi = VisualTreeHelper.GetDpi(this);
+                    double dpiY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+                    Point anchorScreenPt = element.PointToScreen(new Point(0, 6));
+                    Program.ShowCaretAnchorPreview(
+                        (int)Math.Round(anchorScreenPt.X),
+                        (int)Math.Round(anchorScreenPt.Y),
+                        (int)Math.Round(20.0 * dpiY),
+                        showEnglish);
+                    return;
+                }
+            }
+            catch
+            {
+            }
+            Program.ShowImePreview(showEnglish ? 1 : 0);
         }
 
         private void QueueDebouncedSave()
